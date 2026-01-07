@@ -588,13 +588,13 @@ int count = FFmpegRTSPLibrary.getActiveStreamCount();
 @Override
 protected void onPause() {
     super.onPause();
-    FFmpegRTSPLibrary.onAppBackground();
+    FFmpegRTSPLibrary.onAppBackground();//可选
 }
 
 @Override
 protected void onResume() {
     super.onResume();
-    FFmpegRTSPLibrary.onAppForeground();
+    FFmpegRTSPLibrary.onAppForeground();//可选
 }
 ```
 
