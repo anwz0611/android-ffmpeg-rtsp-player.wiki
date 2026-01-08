@@ -97,7 +97,7 @@ int streamId = FFmpegRTSPLibrary.createStream(config);
 FFmpegRTSPLibrary.changeStreamUrlAsync(streamId, newUrl, 
     new FFmpegCallbacks.StreamChangeCallback() {
         @Override
-        public void onStreamChanged(int streamId, String newUrl) {
+        public void onStreamChanged(int streamId, String newUrl, VideoInfo videoInfo) {
             Log.i(TAG, "URL切换成功: " + newUrl);
         }
 
@@ -802,7 +802,7 @@ FFmpegCallbacks.RecordingStopCallback {
 
 // 流URL切换回调
 FFmpegCallbacks.StreamChangeCallback {
-    void onStreamChanged(int streamId, String newUrl);
+    void onStreamChanged(int streamId, String newUrl, VideoInfo videoInfo);
     void onStreamChangeError(int streamId, int errorCode, String errorMessage);
 }
 ```
