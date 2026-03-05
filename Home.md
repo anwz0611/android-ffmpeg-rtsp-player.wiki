@@ -10,13 +10,14 @@
 - [二、流管理](#二流管理)
 - [三、播放控制](#三播放控制)
 - [四、Surface 管理](#四surface-管理)
-- [五、录制功能](#五录制功能)
-- [六、YUV 数据处理](#六yuv-数据处理)
-- [七、画面变换管理](#七画面变换管理)
-- [八、统计和状态查询](#八统计和状态查询)
-- [九、生命周期管理](#九生命周期管理)
-- [十、配置管理](#十配置管理)
-- [十一、数据模型](#十一数据模型)
+- [五、截图功能](#五截图功能)
+- [六、录制功能](#六录制功能)
+- [七、YUV 数据处理](#七yuv-数据处理)
+- [八、画面变换管理](#八画面变换管理)
+- [九、统计和状态查询](#九统计和状态查询)
+- [十、生命周期管理](#十生命周期管理)
+- [十一、配置管理](#十一配置管理)
+- [十二、数据模型](#十二数据模型)
 
 ---
 
@@ -47,43 +48,34 @@ dependencies {
 
 ### 2.1 创建流
 
-#### 方法 1：使用默认配置（硬件解码）
+#### 方法 1：使用 StreamConfig 默认参数（硬件解码，默认关闭音频）
 
 ```java
-int streamId = FFmpegRTSPLibrary.createStream("rtsp://your-server/stream");
+StreamConfig config = new StreamConfig.Builder("rtsp://your-server/stream").build();
+int streamId = FFmpegRTSPLibrary.createStream(config);
 ```
 
-#### 方法 2：指定解码模式
+> 默认参数：`useSoftwareDecode=false`、`audioEnabled=false`、`latencyMode=ULTRA_LOW_LATENCY`、`enableFastSeek=true`。
 
-```java
-// useSoftwareDecode: true=软件解码, false=硬件解码
-int streamId = FFmpegRTSPLibrary.createStreamWithDecodeMode(url, true);
-```
-
-#### 方法 3：指定解码模式和音频开关
-
-```java
-// 参数: url, useSoftwareDecode(是否软件解码), audioEnabled(是否启用音频)
-int streamId = FFmpegRTSPLibrary.createStreamWithOptions(url, false, true);
-```
-
-> **注意**：此方法已废弃，推荐使用 `StreamConfig` 方式（方法 4）。
-
-#### 方法 4：使用 StreamConfig（推荐，支持完整配置）
+#### 方法 2：使用 StreamConfig 完整配置（推荐）
 
 ```java
 StreamConfig config = new StreamConfig.Builder(url)
         .useSoftwareDecode(false)              // 是否使用软件解码
-        .audioEnabled(true)                    // 是否启用音频
+        .audioEnabled(true)                    // 是否启用音频（默认 false）
         .transportProtocol(TransportProtocol.AUTO)  // 传输协议
         .bufferSize(4096)                      // 缓冲区大小（字节）
         .timeout(10000)                        // 超时时间（毫秒）
+        .enableFastSeek(true)                  // 低延迟模式下是否启用 fastseek（默认 true）
         .proxyUrl("http://proxy.example.com") // 代理URL（可选）
         .proxyUsername("user")                 // 代理用户名（可选）
         .proxyPassword("pass")                // 代理密码（可选）
         .enableKeepAlive(true)                 // 是否启用Keep-Alive
         .keepAliveInterval(30)                 // Keep-Alive间隔（秒）
         .rendererType(RendererType.AUTO)       // 渲染器类型
+        .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY) // 延迟模式（默认 ULTRA_LOW_LATENCY）
+        .clockPolicy(StreamConfig.ClockPolicy.AUTO)     // 主时钟策略（默认 AUTO）
+        .audioInitBufferMs(200)                // 音频初始化缓冲（毫秒，默认 200）
         .build();
 
 int streamId = FFmpegRTSPLibrary.createStream(config);
@@ -97,7 +89,7 @@ int streamId = FFmpegRTSPLibrary.createStream(config);
 FFmpegRTSPLibrary.changeStreamUrlAsync(streamId, newUrl, 
     new FFmpegCallbacks.StreamChangeCallback() {
         @Override
-        public void onStreamChanged(int streamId, String newUrl, VideoInfo videoInfo) {
+        public void onStreamChanged(int streamId, String newUrl) {
             Log.i(TAG, "URL切换成功: " + newUrl);
         }
 
@@ -125,7 +117,7 @@ FFmpegRTSPLibrary.destroyAllStreamsAsync();
 ### 2.4 销毁管理器（完全清理）
 
 ```java
-int result = FFmpegRTSPLibrary.destroyManager();//应用销毁的时候调用
+int result = FFmpegRTSPLibrary.destroyManager();
 // result: 0=成功, -1=失败
 ```
 
@@ -198,11 +190,84 @@ public void surfaceDestroyed(SurfaceHolder holder) {
 }
 ```
 
+## 五、截图功能
+
+### 5.1 快速截图（默认参数）
+
+```java
+FFmpegRTSPLibrary.captureFrameAsync(streamId, new FFmpegCallbacks.FrameCaptureCallback() {
+    @Override
+    public void onCaptureSuccess(int streamId, FrameCaptureResult result) {
+        byte[] jpegBytes = result.getImageBytes(); // 默认返回 JPEG bytes（quality=92）
+        Log.i(TAG, "截图成功: " + result.getWidth() + "x" + result.getHeight());
+    }
+
+    @Override
+    public void onCaptureError(int streamId, int errorCode, String errorMessage) {
+        Log.e(TAG, "截图失败: " + errorCode + " - " + errorMessage);
+    }
+});
+```
+
+### 5.2 自定义截图参数
+
+```java
+FrameCaptureRequest request = new FrameCaptureRequest.Builder()
+        .targetWidth(960)                   // 可选，0=自动按视频分辨率
+        .quality(90)                        // JPEG/PNG 压缩质量（PNG 忽略质量）
+        .timeoutMs(2000)                    // 截图超时
+        .imageFormat(FrameCaptureRequest.ImageFormat.JPEG)
+        .outputPath("/sdcard/Movies/capture_01.jpg") // 可选，保存文件
+        .returnBytes(false)                 // 是否回传字节数组
+        .returnBitmap(false)                // 是否回传 Bitmap
+        .build();
+
+FFmpegRTSPLibrary.captureFrameAsync(streamId, request, callback);
+```
+
+### 5.3 显式指定 Surface（多 Surface 切换场景）
+
+```java
+Surface surface = surfaceView.getHolder().getSurface();
+FFmpegRTSPLibrary.captureFrameAsync(streamId, surface, request, callback);
+```
+
+### 5.4 结果对象（FrameCaptureResult）
+
+- `getWidth()/getHeight()`: 截图尺寸
+- `getTimestampMs()`: 截图时间（毫秒）
+- `getFramePtsNs()`: 帧时间戳（纳秒）
+- `getOutputPath()`: 文件保存路径（设置了 `outputPath` 时有值）
+- `getImageBytes()`: 编码后图片 bytes（由 `returnBytes` 决定是否返回）
+- `getBitmap()`: `Bitmap`（由 `returnBitmap` 决定是否返回）
+- `recycleBitmap()`: 主动释放 Bitmap 内存
+
+### 5.5 错误码
+
+错误码常量定义在 `com.jxj.ffmpegrtsp.lib.capture.FrameCaptureErrorCode`。
+
+- `CAPTURE_ERROR_INVALID_ARGUMENT (-20001)`: 参数非法
+- `CAPTURE_ERROR_UNSUPPORTED (-20002)`: 当前设备或环境不支持截图
+- `CAPTURE_ERROR_SURFACE_NOT_READY (-20003)`: Surface 未就绪或失效
+- `CAPTURE_ERROR_CAPTURE_IN_PROGRESS (-20004)`: 同一流已有截图进行中
+- `CAPTURE_ERROR_PIXEL_COPY_FAILED (-20005)`: 系统截图失败
+- `CAPTURE_ERROR_IO_FAILED (-20006)`: 文件写入或编码失败
+- `CAPTURE_ERROR_TIMEOUT (-20007)`: 截图超时
+- `CAPTURE_ERROR_INTERNAL (-20008)`: 其他内部错误
+
+### 5.6 使用建议
+
+- 回调在线程：主线程（UI 线程）回调，便于直接更新 UI。
+- 若设置 `returnBitmap(true)`，Bitmap 生命周期由调用方管理，可调用 `result.recycleBitmap()` 释放内存。
+- 仅保存文件时建议 `returnBytes(false) + returnBitmap(false)`，可降低 Java 堆峰值。
+- 高分辨率设备建议设置 `targetWidth`（如 960/1280），避免单次截图内存突增。
+- 使用 `captureFrameAsync(streamId, surface, request, callback)` 时，需确保 `Surface` 已就绪。
+
 ---
 
-## 五、录制功能
+## 六、录制功能
 
-### 5.1 开始录制
+### 6.1 开始录制
 
 ```java
 FFmpegRTSPLibrary.startRecordingAsync(streamId, "/sdcard/record.mp4",
@@ -219,7 +284,7 @@ FFmpegRTSPLibrary.startRecordingAsync(streamId, "/sdcard/record.mp4",
     });
 ```
 
-### 5.2 停止录制
+### 6.2 停止录制
 
 ```java
 FFmpegRTSPLibrary.stopRecordingAsync(streamId, new FFmpegCallbacks.RecordingStopCallback() {
@@ -237,11 +302,11 @@ FFmpegRTSPLibrary.stopRecordingAsync(streamId, new FFmpegCallbacks.RecordingStop
 
 ---
 
-## 六、YUV 数据处理
+## 七、YUV 数据处理
 
 > **注意**：YUV 数据处理功能仅在**软件解码模式**下可用。
 
-### 6.1 注册 YUV 处理器
+### 7.1 注册 YUV 处理器
 
 ```java
 IYUVFrameProcessor processor = new IYUVFrameProcessor() {
@@ -281,7 +346,7 @@ IYUVFrameProcessor processor = new IYUVFrameProcessor() {
 boolean success = FFmpegRTSPLibrary.registerYUVProcessor(streamId, processor);
 ```
 
-### 6.2 处理模式说明
+### 7.2 处理模式说明
 
 #### OBSERVE_ONLY（只读观察）
 
@@ -337,19 +402,19 @@ public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
 }
 ```
 
-### 6.3 注销 YUV 处理器
+### 7.3 注销 YUV 处理器
 
 ```java
 boolean success = FFmpegRTSPLibrary.unregisterYUVProcessor(streamId, processor);
 ```
 
-### 6.4 清空所有 YUV 处理器
+### 7.4 清空所有 YUV 处理器
 
 ```java
 FFmpegRTSPLibrary.clearYUVProcessors(streamId);
 ```
 
-### 6.5 内置渲染控制
+### 7.5 内置渲染控制
 
 #### 禁用内置渲染
 
@@ -369,7 +434,7 @@ boolean enabled = FFmpegRTSPLibrary.isBuiltinRenderEnabled(streamId);
 int count = FFmpegRTSPLibrary.getYUVProcessorCount(streamId);
 ```
 
-### 6.6 异步 YUV 处理
+### 7.6 异步 YUV 处理
 
 对于耗时操作（如 AI 分析、复杂图像处理），可以使用 `IAsyncYUVProcessor` 接口，避免阻塞解码线程。
 
@@ -428,7 +493,7 @@ FFmpegRTSPLibrary.registerYUVProcessor(streamId, asyncProcessor);
 - 超时任务会被自动取消
 - 异步处理结果不会影响渲染（除非在回调中手动处理）
 
-### 6.7 YUV 性能统计
+### 7.7 YUV 性能统计
 
 ```java
 // 获取性能统计
@@ -456,11 +521,11 @@ FFmpegRTSPLibrary.resetYUVPerformanceStats(streamId);
 
 ---
 
-## 七、画面变换管理
+## 八、画面变换管理
 
 > **注意**：画面变换功能仅在**软件解码模式**下可用。
 
-### 7.1 画面旋转
+### 8.1 画面旋转
 
 ```java
 import com.jxj.ffmpegrtsp.lib.transform.VideoTransformManager;
@@ -484,7 +549,7 @@ VideoTransformManager.Rotation next = VideoTransformManager.rotateNext(streamId)
 - `ROTATION_180`: 旋转 180 度
 - `ROTATION_270`: 顺时针旋转 270 度（逆时针 90 度）
 
-### 7.2 水平镜像
+### 8.2 水平镜像
 
 ```java
 // 设置水平镜像（常用于前置摄像头，实现左右翻转）
@@ -497,7 +562,7 @@ boolean isMirrored = VideoTransformManager.getMirrorHorizontal(streamId);
 boolean newState = VideoTransformManager.toggleMirror(streamId);
 ```
 
-### 7.3 垂直翻转
+### 8.3 垂直翻转
 
 ```java
 // 设置垂直翻转
@@ -510,7 +575,7 @@ boolean isFlipped = VideoTransformManager.getFlipVertical(streamId);
 boolean newState = VideoTransformManager.toggleFlip(streamId);
 ```
 
-### 7.4 缩放模式
+### 8.4 缩放模式
 
 ```java
 // 设置缩放模式
@@ -526,7 +591,7 @@ VideoTransformManager.ScaleType scaleType = VideoTransformManager.getScaleType(s
 - `CENTER_CROP`: 保持比例裁剪填满
 - `CENTER_INSIDE`: 保持比例完整显示
 
-### 7.5 电子放大
+### 8.5 电子放大
 
 ```java
 // 设置电子放大（监控场景常用，用于区域放大查看细节）
@@ -538,14 +603,14 @@ VideoTransformManager.setZoom(streamId, 2.0f, 0.5f, 0.5f);
 VideoTransformManager.setZoom(streamId, 2.0f);
 ```
 
-### 7.6 重置画面变换
+### 8.6 重置画面变换
 
 ```java
 // 重置所有画面变换为默认值
 VideoTransformManager.resetTransform(streamId);
 ```
 
-### 7.7 OSD 叠加（监控场景）
+### 8.7 OSD 叠加（监控场景）
 
 ```java
 // 设置通道名称（如"大门入口"、"一楼大厅"）
@@ -563,16 +628,16 @@ VideoTransformManager.setAlarmBlink(streamId, true);
 
 ---
 
-## 八、统计和状态查询
+## 九、统计和状态查询
 
-### 7.1 获取流统计信息
+### 9.1 获取流统计信息
 
 ```java
 String statsJson = FFmpegRTSPLibrary.getStreamStats(streamId);
 // 返回 JSON 格式的统计信息字符串
 ```
 
-### 7.2 获取活跃流数量
+### 9.2 获取活跃流数量
 
 ```java
 int count = FFmpegRTSPLibrary.getActiveStreamCount();
@@ -580,25 +645,25 @@ int count = FFmpegRTSPLibrary.getActiveStreamCount();
 
 ---
 
-## 九、生命周期管理
+## 十、生命周期管理
 
-### 8.1 应用前后台切换
+### 10.1 应用前后台切换
 
 ```java
 @Override
 protected void onPause() {
     super.onPause();
-    FFmpegRTSPLibrary.onAppBackground();//可选
+    FFmpegRTSPLibrary.onAppBackground();
 }
 
 @Override
 protected void onResume() {
     super.onResume();
-    FFmpegRTSPLibrary.onAppForeground();//可选
+    FFmpegRTSPLibrary.onAppForeground();
 }
 ```
 
-### 8.2 Activity 销毁时清理
+### 10.2 Activity 销毁时清理
 
 ```java
 @Override
@@ -610,16 +675,16 @@ protected void onDestroy() {
 
 ---
 
-## 十、配置管理
+## 十一、配置管理
 
-### 9.1 设置日志级别
+### 11.1 设置日志级别
 
 ```java
 // 日志级别：0=VERBOSE, 1=DEBUG, 2=INFO, 3=WARN, 4=ERROR
 FFmpegRTSPLibrary.setLogLevel(2);
 ```
 
-### 9.2 启用/禁用日志
+### 11.2 启用/禁用日志
 
 ```java
 FFmpegRTSPLibrary.enableLogging(true);  // 启用日志
@@ -628,9 +693,9 @@ FFmpegRTSPLibrary.enableLogging(false); // 禁用日志
 
 ---
 
-## 十一、数据模型
+## 十二、数据模型
 
-### 10.1 StreamConfig
+### 12.1 StreamConfig
 
 流配置类，使用 Builder 模式创建。
 
@@ -638,16 +703,20 @@ FFmpegRTSPLibrary.enableLogging(false); // 禁用日志
 
 - `url`: 流地址（必需）
 - `useSoftwareDecode`: 是否使用软件解码（默认 false）
-- `audioEnabled`: 是否启用音频（默认 true）
+- `audioEnabled`: 是否启用音频（默认 false）
 - `transportProtocol`: 传输协议（AUTO/TCP/UDP/MULTICAST，默认 AUTO）
 - `bufferSize`: 缓冲区大小（字节，默认 4096）
 - `timeoutMs`: 超时时间（毫秒，默认 10000）
+- `enableFastSeek`: 低延迟模式下是否注入 `fflags=fastseek`（默认 true，仅 RTSP 协议白名单生效）
 - `proxyUrl`: 代理URL（可选）
 - `proxyUsername`: 代理用户名（可选）
 - `proxyPassword`: 代理密码（可选）
 - `enableKeepAlive`: 是否启用Keep-Alive（默认 true）
 - `keepAliveInterval`: Keep-Alive间隔（秒，默认 30）
 - `rendererType`: 渲染器类型（AUTO/SOFTWARE/OPENGL，默认 AUTO）
+- `latencyMode`: 延迟模式（BALANCED/ULTRA_LOW_LATENCY，默认 ULTRA_LOW_LATENCY）
+- `clockPolicy`: 主时钟策略（AUTO/AUDIO_MASTER/VIDEO_MASTER，默认 AUTO）
+- `audioInitBufferMs`: 音频初始化缓冲（毫秒，范围 20~1000，默认 200）
 
 **枚举类型**：
 
@@ -662,9 +731,34 @@ StreamConfig.TransportProtocol.MULTICAST
 StreamConfig.RendererType.AUTO      // 自动选择
 StreamConfig.RendererType.SOFTWARE  // 软件渲染
 StreamConfig.RendererType.OPENGL    // OpenGL ES 渲染
+
+// 延迟模式
+StreamConfig.LatencyMode.BALANCED           // 平衡模式
+StreamConfig.LatencyMode.ULTRA_LOW_LATENCY  // 极低延迟模式（视频优先）
+
+// 主时钟策略
+StreamConfig.ClockPolicy.AUTO         // 自动（低延迟模式下偏视频主时钟）
+StreamConfig.ClockPolicy.AUDIO_MASTER // 音频主时钟
+StreamConfig.ClockPolicy.VIDEO_MASTER // 视频主时钟
 ```
 
-### 10.2 VideoInfo
+**低延迟配置建议**：
+
+- 低延迟优先（推荐）：`latencyMode(ULTRA_LOW_LATENCY) + clockPolicy(VIDEO_MASTER) + audioInitBufferMs(60~120)`
+- 平衡稳定：`latencyMode(BALANCED) + clockPolicy(AUTO) + audioInitBufferMs(150~250)`
+
+**示例（低延迟优先）**：
+
+```java
+StreamConfig config = new StreamConfig.Builder(url)
+        .audioEnabled(false) // 整体默认关闭，按需开启
+        .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY)
+        .clockPolicy(StreamConfig.ClockPolicy.VIDEO_MASTER)
+        .audioInitBufferMs(80)
+        .build();
+```
+
+### 12.2 VideoInfo
 
 视频信息类。
 
@@ -677,7 +771,7 @@ public class VideoInfo {
 }
 ```
 
-### 10.3 YUVFrameInfo
+### 12.3 YUVFrameInfo
 
 YUV 帧信息类。
 
@@ -704,7 +798,7 @@ public final class YUVFrameInfo {
 }
 ```
 
-### 10.4 YUVProcessMode
+### 12.4 YUVProcessMode
 
 YUV 处理模式枚举。
 
@@ -716,7 +810,7 @@ public enum YUVProcessMode {
 }
 ```
 
-### 10.5 YUVProcessResult
+### 12.5 YUVProcessResult
 
 YUV 处理结果类。
 
@@ -728,7 +822,7 @@ YUVProcessResult.skipRender()                     // 跳过渲染
 YUVProcessResult.renderProcessed(y, u, v)        // 使用处理后数据渲染
 ```
 
-### 11.6 IAsyncYUVProcessor
+### 12.6 IAsyncYUVProcessor
 
 异步 YUV 处理器接口，扩展 `IYUVFrameProcessor`。
 
@@ -751,7 +845,7 @@ public interface IAsyncYUVProcessor extends IYUVFrameProcessor {
 }
 ```
 
-### 11.7 VideoTransformManager
+### 12.7 VideoTransformManager
 
 画面变换管理器类。
 
@@ -771,7 +865,7 @@ VideoTransformManager.ScaleType.CENTER_CROP     // 保持比例裁剪填满
 VideoTransformManager.ScaleType.CENTER_INSIDE   // 保持比例完整显示
 ```
 
-### 11.8 FFmpegCallbacks
+### 12.8 FFmpegCallbacks
 
 回调接口集合。
 
@@ -802,12 +896,12 @@ FFmpegCallbacks.RecordingStopCallback {
 
 // 流URL切换回调
 FFmpegCallbacks.StreamChangeCallback {
-    void onStreamChanged(int streamId, String newUrl, VideoInfo videoInfo);
+    void onStreamChanged(int streamId, String newUrl);
     void onStreamChangeError(int streamId, int errorCode, String errorMessage);
 }
 ```
 
-### 11.9 PerformanceStats
+### 12.9 PerformanceStats
 
 性能统计信息。
 
@@ -824,7 +918,7 @@ public static class PerformanceStats {
 }
 ```
 
-### 11.10 MemoryStats
+### 12.10 MemoryStats
 
 内存统计信息。
 
@@ -845,7 +939,9 @@ public static class MemoryStats {
 
 ```java
 // 1. 创建流
-int streamId = FFmpegRTSPLibrary.createStream("rtsp://your-server/stream");
+int streamId = FFmpegRTSPLibrary.createStream(
+        new StreamConfig.Builder("rtsp://your-server/stream").build()
+);
 
 // 2. 设置Surface
 Surface surface = surfaceView.getHolder().getSurface();
@@ -956,7 +1052,11 @@ FFmpegRTSPLibrary.startPlayAsync(streamId, null);
 
 ```java
 // 1. 创建流（必须使用软件解码）
-int streamId = FFmpegRTSPLibrary.createStreamWithDecodeMode(url, true);
+int streamId = FFmpegRTSPLibrary.createStream(
+        new StreamConfig.Builder(url)
+                .useSoftwareDecode(true)
+                .build()
+);
 
 // 2. 设置画面旋转（适配摄像头安装角度）
 VideoTransformManager.setRotationDegrees(streamId, 90);
@@ -1015,4 +1115,3 @@ RTSP、RTMP、HTTP、HLS、HTTP-FLV、RTP、UDP、TCP
 ## 环境要求
 
 - Android 7.0+ (API 24)
-
