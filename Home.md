@@ -76,12 +76,32 @@ StreamConfig config = new StreamConfig.Builder(url)
         .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY) // 延迟模式（默认 ULTRA_LOW_LATENCY）
         .clockPolicy(StreamConfig.ClockPolicy.AUTO)     // 主时钟策略（默认 AUTO）
         .audioInitBufferMs(200)                // 音频初始化缓冲（毫秒，默认 200）
+        .enableDisconnectRecovery(true)        // 是否启用断流自动恢复（默认 true）
+        .disconnectRecoveryMaxAttempts(3)      // 断流恢复最大尝试次数（默认 3）
+        .disconnectRecoveryIntervalMs(300)     // 断流恢复重试间隔（毫秒，默认 300）
+        .disconnectRecoveryNoPacketTimeoutMs(1500) // 连续无包多久判定为坏流（毫秒，默认 1500）
+        .disconnectRecoveryConnectTimeoutMs(3000)  // 单次恢复连接等待上限（毫秒，默认 3000）
         .build();
 
 int streamId = FFmpegRTSPLibrary.createStream(config);
 ```
 
 **返回值**：成功返回流ID（≥0），失败返回-1
+
+#### StreamConfig 新增断流恢复参数说明
+
+- `enableDisconnectRecovery`
+  native 是否自动处理断流恢复。建议保持 `true`，避免 调用 层自己接管恢复时序。
+- `disconnectRecoveryMaxAttempts`
+  断流后最多尝试恢复多少次。超过后会回调最终失败并把流置为错误态。
+- `disconnectRecoveryIntervalMs`
+  两次恢复尝试之间的等待时间。该值只影响恢复节奏。
+- `disconnectRecoveryNoPacketTimeoutMs`
+  连续多久读不到数据包，native 会判定当前流已断流并进入恢复流程。
+- `disconnectRecoveryConnectTimeoutMs`
+  单次恢复连接最多等待多久。超时后本次恢复记为失败，按剩余次数继续或最终报错。
+
+> 推荐默认值：`enableDisconnectRecovery=true`、`disconnectRecoveryMaxAttempts=3`、`disconnectRecoveryIntervalMs=300`、`disconnectRecoveryNoPacketTimeoutMs=1500`、`disconnectRecoveryConnectTimeoutMs=3000`。
 
 ### 2.2 切换流URL
 
@@ -159,6 +179,50 @@ FFmpegRTSPLibrary.stopPlayAsync(streamId, new FFmpegCallbacks.PlaybackStopCallba
     }
 });
 ```
+
+### 3.3 监听播放过程中的状态和最终错误
+
+`PlaybackStartCallback` 只负责一次性启动结果。
+
+如果需要监听播放过程中发生的断流恢复失败、native 最终错误态、状态变更，应注册 `StreamEventCallback`：
+
+```java
+FFmpegRTSPLibrary.setStreamEventCallback(streamId, new FFmpegCallbacks.StreamEventCallback() {
+    @Override
+    public void onError(int streamId, int errorCode, String errorMessage) {
+        StreamErrorCode code = StreamErrorCode.fromValue(errorCode);
+        Log.e(TAG, "流错误: " + code + ", msg=" + errorMessage);
+
+        if (code == StreamErrorCode.RECONNECTION_FAILED ||
+            code == StreamErrorCode.CLEANUP_FAILED) {
+            // 彻底断流或 native 清理未收敛，当前流已无法继续恢复
+        }
+    }
+
+    @Override
+    public void onStateChanged(int streamId, int stateCode) {
+        StreamStateCode state = StreamStateCode.fromValue(stateCode);
+        Log.i(TAG, "流状态变更: " + state);
+
+        if (state == StreamStateCode.ERROR) {
+            // 当前流已进入错误态
+        }
+    }
+});
+```
+
+#### 清除监听
+
+```java
+FFmpegRTSPLibrary.clearStreamEventCallback(streamId);
+```
+
+#### 使用说明
+
+- 回调触发线程：子线程，如需更新 UI 请切到主线程。
+- `onError(...)` 用于接收 native 最终错误结果，例如 `RECONNECTION_FAILED`、`CLEANUP_FAILED`。
+- `onStateChanged(...)` 用于接收流状态变化，例如 `PLAYING`、`PAUSED`、`ERROR`。
+- 建议在创建流后尽早注册，在销毁流前或页面退出时主动清除。
 
 ---
 
@@ -898,6 +962,12 @@ FFmpegCallbacks.RecordingStopCallback {
 FFmpegCallbacks.StreamChangeCallback {
     void onStreamChanged(int streamId, String newUrl);
     void onStreamChangeError(int streamId, int errorCode, String errorMessage);
+}
+
+// 流事件回调（播放过程中的状态/最终错误）
+FFmpegCallbacks.StreamEventCallback {
+    void onError(int streamId, int errorCode, String errorMessage);
+    void onStateChanged(int streamId, int stateCode);
 }
 ```
 
