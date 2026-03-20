@@ -6,24 +6,38 @@
 
 ## 目录
 
-- [一、基础配置](#一基础配置)
-- [二、流管理](#二流管理)
-- [三、播放控制](#三播放控制)
-- [四、Surface 管理](#四surface-管理)
-- [五、截图功能](#五截图功能)
-- [六、录制功能](#六录制功能)
-- [七、YUV 数据处理](#七yuv-数据处理)
-- [八、画面变换管理](#八画面变换管理)
-- [九、统计和状态查询](#九统计和状态查询)
-- [十、生命周期管理](#十生命周期管理)
-- [十一、配置管理](#十一配置管理)
-- [十二、数据模型](#十二数据模型)
+- [一、接入原则](#一接入原则)
+- [二、快速开始](#二快速开始)
+- [三、StreamPlayer 核心 API](#三streamplayer-核心-api)
+- [四、事件回调](#四事件回调)
+- [五、StreamConfig 配置项](#五streamconfig-配置项)
+- [六、截图功能](#六截图功能)
+- [七、录制功能](#七录制功能)
+- [八、YUV 数据处理](#八yuv-数据处理)
+- [九、画面变换](#九画面变换)
+- [十、状态与统计](#十状态与统计)
+- [十一、数据模型](#十一数据模型)
 
 ---
 
-## 一、基础配置
+## 一、接入方式
 
-### 1.1 引入依赖
+普通业务页面使用 `StreamPlayer`：
+
+- 最短接入：`StreamPlayer.play(surfaceView, url)`
+- 需要页面销毁时自动释放：`StreamPlayer.play(owner, surfaceView, url)`
+- 需要调参：`StreamPlayer.playWithConfig(...)`
+
+### 1.1 生命周期
+
+- 传入 `LifecycleOwner` 时，播放器会在对应生命周期结束时自动释放
+- 不传入 `LifecycleOwner` 时，需要业务层自己调用 `release()`
+
+---
+
+## 二、快速开始
+
+### 2.1 引入依赖
 
 在 `app/build.gradle` 中添加：
 
@@ -33,7 +47,7 @@ dependencies {
 }
 ```
 
-### 1.2 添加权限
+### 2.2 添加权限
 
 在 `AndroidManifest.xml` 中添加：
 
@@ -42,468 +56,409 @@ dependencies {
 <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
 ```
 
----
-
-## 二、流管理
-
-### 2.1 创建流
-
-#### 方法 1：使用 StreamConfig 默认参数（硬件解码，默认关闭音频）
+### 2.3 最短播放示例
 
 ```java
-StreamConfig config = new StreamConfig.Builder("rtsp://your-server/stream").build();
-int streamId = FFmpegRTSPLibrary.createStream(config);
+StreamPlayer player = StreamPlayer.play(surfaceView, "rtsp://your-server/stream")
+        .setOnPlaybackStarted(videoInfo ->
+                Log.i(TAG, "播放成功: " + videoInfo))
+        .setOnError((errorCode, errorMessage) ->
+                Log.e(TAG, "播放失败: " + errorCode + ", " + errorMessage));
 ```
 
-> 默认参数：`useSoftwareDecode=false`、`audioEnabled=false`、`latencyMode=ULTRA_LOW_LATENCY`、`enableFastSeek=true`。
+### 2.4 绑定 LifecycleOwner
 
-#### 方法 2：使用 StreamConfig 完整配置（推荐）
+如果页面希望在生命周期结束时自动释放播放器，可以直接传入 `LifecycleOwner`：
+
+```java
+StreamPlayer player = StreamPlayer.play(this, surfaceView, "rtsp://your-server/stream");
+```
+
+### 2.5 需要调参时再使用 `StreamConfig`
+
+```java
+StreamConfig config = new StreamConfig.Builder("rtsp://your-server/stream")
+        .audioEnabled(true)
+        .useSoftwareDecode(true)
+        .build();
+
+StreamPlayer player = StreamPlayer.playWithConfig(this, surfaceView, config);
+```
+
+---
+
+## 三、StreamPlayer 核心 API
+
+### 3.1 创建并开始播放
+
+#### 最短入口
+
+```java
+StreamPlayer player = StreamPlayer.play(surfaceView, url);
+```
+
+#### 带生命周期绑定
+
+```java
+StreamPlayer player = StreamPlayer.play(owner, surfaceView, url);
+```
+
+#### 使用自定义配置
+
+```java
+StreamPlayer player = StreamPlayer.playWithConfig(surfaceView, config);
+```
+
+或：
+
+```java
+StreamPlayer player = StreamPlayer.playWithConfig(owner, surfaceView, config);
+```
+
+### 3.2 开始播放
+
+```java
+player.play();
+```
+
+说明：
+
+- 如果已经在播放，调用会安全返回
+- 如果当前有异步操作正在进行，调用会安全返回
+
+### 3.3 停止播放
+
+```java
+player.stop();
+```
+
+说明：
+
+- `stop()` 会停止播放
+- 如果当前同时在录制，录制也会一并停止
+
+### 3.4 切换播放源
+
+```java
+player.switchSource("rtsp://your-server/backup-stream");
+```
+
+说明：
+
+- 新 URL 不能为空
+- 如果传入的 URL 与当前 URL 相同，会直接忽略
+- 切换完成后会触发 `setOnSourceChanged(...)`
+
+### 3.5 释放播放器
+
+```java
+player.release();
+```
+
+说明：
+
+- 调用后播放器不可继续使用
+- 可重复调用
+- `release()` 会解绑播放器对 `SurfaceView` 的监听，并异步销毁底层流资源
+
+---
+
+## 四、事件回调
+
+`StreamPlayer` 支持轻量事件挂点，不要求业务实现一个“大 Listener”。
+
+### 4.1 状态变化
+
+```java
+player.setOnStateChanged(state -> {
+    Log.i(TAG, "状态: " + state.getStreamStateCode());
+});
+```
+
+### 4.2 播放开始
+
+```java
+player.setOnPlaybackStarted(videoInfo -> {
+    Log.i(TAG, "播放成功: " + videoInfo.width + "x" + videoInfo.height);
+});
+```
+
+### 4.3 播放停止
+
+```java
+player.setOnPlaybackStopped(() -> {
+    Log.i(TAG, "播放已停止");
+});
+```
+
+### 4.4 录制开始
+
+```java
+player.setOnRecordingStarted(outputPath -> {
+    Log.i(TAG, "录制开始: " + outputPath);
+});
+```
+
+### 4.5 录制停止
+
+```java
+player.setOnRecordingStopped(() -> {
+    Log.i(TAG, "录制已停止");
+});
+```
+
+### 4.6 切流完成
+
+```java
+player.setOnSourceChanged((url, videoInfo) -> {
+    Log.i(TAG, "切流成功: " + url);
+});
+```
+
+### 4.7 错误回调
+
+```java
+player.setOnError((errorCode, errorMessage) -> {
+    Log.e(TAG, "播放器错误: " + errorCode + ", " + errorMessage);
+});
+```
+
+### 4.8 回调补充说明
+
+- 回调默认在哪个线程触发，不应在文档里做强依赖假设；如果要更新 UI，建议自行切回主线程
+- `setOnStateChanged(...)`、`setOnPlaybackStarted(...)`、`setOnRecordingStarted(...)`、`setOnError(...)` 在某些场景下会做状态回放，方便页面晚绑定
+- 所有 `setOnXxx(...)` 方法都返回 `StreamPlayer`，支持链式调用
+
+---
+
+## 五、StreamConfig 配置项
+
+`StreamConfig` 只在需要调参时使用。最简单场景优先用：
+
+```java
+StreamPlayer.play(surfaceView, url);
+```
+
+### 5.1 基本示例
 
 ```java
 StreamConfig config = new StreamConfig.Builder(url)
-        .useSoftwareDecode(false)              // 是否使用软件解码
-        .audioEnabled(true)                    // 是否启用音频（默认 false）
-        .transportProtocol(TransportProtocol.AUTO)  // 传输协议
-        .bufferSize(4096)                      // 缓冲区大小（字节）
-        .timeout(10000)                        // 超时时间（毫秒）
-        .enableFastSeek(true)                  // 低延迟模式下是否启用 fastseek（默认 true）
-        .proxyUrl("http://proxy.example.com") // 代理URL（可选）
-        .proxyUsername("user")                 // 代理用户名（可选）
-        .proxyPassword("pass")                // 代理密码（可选）
-        .enableKeepAlive(true)                 // 是否启用Keep-Alive
-        .keepAliveInterval(30)                 // Keep-Alive间隔（秒）
-        .rendererType(RendererType.AUTO)       // 渲染器类型
-        .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY) // 延迟模式（默认 ULTRA_LOW_LATENCY）
-        .clockPolicy(StreamConfig.ClockPolicy.AUTO)     // 主时钟策略（默认 AUTO）
-        .audioInitBufferMs(200)                // 音频初始化缓冲（毫秒，默认 200）
-        .enableDisconnectRecovery(true)        // 是否启用断流自动恢复（默认 true）
-        .disconnectRecoveryMaxAttempts(3)      // 断流恢复最大尝试次数（默认 3）
-        .disconnectRecoveryIntervalMs(300)     // 断流恢复重试间隔（毫秒，默认 300）
-        .disconnectRecoveryNoPacketTimeoutMs(1500) // 连续无包多久判定为坏流（毫秒，默认 1500）
-        .disconnectRecoveryConnectTimeoutMs(3000)  // 单次恢复连接等待上限（毫秒，默认 3000）
+        .useSoftwareDecode(false)
+        .audioEnabled(true)
+        .transportProtocol(StreamConfig.TransportProtocol.AUTO)
+        .bufferSize(4096)
+        .timeout(10000)
+        .enableFastSeek(true)
+        .rendererType(StreamConfig.RendererType.AUTO)
+        .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY)
+        .clockPolicy(StreamConfig.ClockPolicy.AUTO)
+        .audioInitBufferMs(200)
+        .enableDisconnectRecovery(true)
+        .disconnectRecoveryMaxAttempts(3)
+        .disconnectRecoveryIntervalMs(300)
+        .disconnectRecoveryNoPacketTimeoutMs(1500)
+        .disconnectRecoveryConnectTimeoutMs(3000)
         .build();
-
-int streamId = FFmpegRTSPLibrary.createStream(config);
 ```
 
-**返回值**：成功返回流ID（≥0），失败返回-1
+### 5.2 常用配置项说明
 
-#### StreamConfig 新增断流恢复参数说明
+- `useSoftwareDecode(boolean)`
+  是否使用软件解码。YUV 数据处理、画面变换等能力通常要求软件解码。
+- `audioEnabled(boolean)`
+  是否启用音频。
+- `transportProtocol(TransportProtocol)`
+  RTSP 传输协议，可选 `AUTO / TCP / UDP / MULTICAST`。
+- `bufferSize(int)`
+  网络缓冲区大小。
+- `timeout(int)`
+  超时时间，单位毫秒。
+- `enableFastSeek(boolean)`
+  低延迟模式下是否启用更激进的 fastseek 策略。
+- `rendererType(RendererType)`
+  渲染类型，可选 `AUTO / SOFTWARE / OPENGL`。
+- `latencyMode(LatencyMode)`
+  延迟模式，可选 `BALANCED / ULTRA_LOW_LATENCY`。
+- `clockPolicy(ClockPolicy)`
+  主时钟策略，可选 `AUTO / AUDIO_MASTER / VIDEO_MASTER`。
+- `audioInitBufferMs(int)`
+  音频初始化缓冲时长，单位毫秒。
 
-- `enableDisconnectRecovery`
-  native 是否自动处理断流恢复。建议保持 `true`，避免 调用 层自己接管恢复时序。
-- `disconnectRecoveryMaxAttempts`
-  断流后最多尝试恢复多少次。超过后会回调最终失败并把流置为错误态。
-- `disconnectRecoveryIntervalMs`
-  两次恢复尝试之间的等待时间。该值只影响恢复节奏。
-- `disconnectRecoveryNoPacketTimeoutMs`
-  连续多久读不到数据包，native 会判定当前流已断流并进入恢复流程。
-- `disconnectRecoveryConnectTimeoutMs`
-  单次恢复连接最多等待多久。超时后本次恢复记为失败，按剩余次数继续或最终报错。
+### 5.3 断流恢复相关参数
 
-> 推荐默认值：`enableDisconnectRecovery=true`、`disconnectRecoveryMaxAttempts=3`、`disconnectRecoveryIntervalMs=300`、`disconnectRecoveryNoPacketTimeoutMs=1500`、`disconnectRecoveryConnectTimeoutMs=3000`。
+- `enableDisconnectRecovery(boolean)`
+  是否启用 native 自动断流恢复。通常建议保持开启。
+- `disconnectRecoveryMaxAttempts(int)`
+  最大恢复尝试次数。
+- `disconnectRecoveryIntervalMs(int)`
+  两次恢复之间的等待时间。
+- `disconnectRecoveryNoPacketTimeoutMs(int)`
+  连续无包多久判定为坏流。
+- `disconnectRecoveryConnectTimeoutMs(int)`
+  单次恢复连接等待上限。
 
-### 2.2 切换流URL
+推荐默认值：
 
-```java
-FFmpegRTSPLibrary.changeStreamUrlAsync(streamId, newUrl, 
-    new FFmpegCallbacks.StreamChangeCallback() {
-        @Override
-        public void onStreamChanged(int streamId, String newUrl) {
-            Log.i(TAG, "URL切换成功: " + newUrl);
-        }
-
-        @Override
-        public void onStreamChangeError(int streamId, int errorCode, String errorMessage) {
-            Log.e(TAG, "URL切换失败: " + errorMessage);
-        }
-    });
-```
-
-### 2.3 销毁流
-
-#### 销毁单个流
-
-```java
-FFmpegRTSPLibrary.destroyStreamAsync(streamId);
-```
-
-#### 销毁所有流
-
-```java
-FFmpegRTSPLibrary.destroyAllStreamsAsync();
-```
-
-### 2.4 销毁管理器（完全清理）
-
-```java
-int result = FFmpegRTSPLibrary.destroyManager();
-// result: 0=成功, -1=失败
-```
+- `enableDisconnectRecovery=true`
+- `disconnectRecoveryMaxAttempts=3`
+- `disconnectRecoveryIntervalMs=300`
+- `disconnectRecoveryNoPacketTimeoutMs=1500`
+- `disconnectRecoveryConnectTimeoutMs=3000`
 
 ---
 
-## 三、播放控制
+## 六、截图功能
 
-### 3.1 开始播放
+### 6.1 最简单截图
 
 ```java
-FFmpegRTSPLibrary.startPlayAsync(streamId, new FFmpegCallbacks.PlaybackStartCallback() {
-    @Override
-    public void onPlaybackStarted(int streamId, VideoInfo videoInfo) {
-        if (videoInfo != null) {
-            Log.i(TAG, "视频信息: " + videoInfo.width + "x" + videoInfo.height +
-                       ", fps=" + videoInfo.fps + ", codec=" + videoInfo.codec);
-        }
-    }
-
-    @Override
-    public void onPlaybackError(int streamId, int errorCode, String errorMessage) {
-        Log.e(TAG, "播放失败: " + errorCode + " - " + errorMessage);
-    }
+player.captureFrame(result -> {
+    Log.i(TAG, "截图成功: " + result.getWidth() + "x" + result.getHeight());
 });
 ```
 
-### 3.2 停止播放
-
-```java
-FFmpegRTSPLibrary.stopPlayAsync(streamId, new FFmpegCallbacks.PlaybackStopCallback() {
-    @Override
-    public void onPlaybackStopped(int streamId) {
-        Log.i(TAG, "播放停止");
-    }
-
-    @Override
-    public void onPlaybackError(int streamId, int errorCode, String errorMessage) {
-        Log.e(TAG, "停止失败: " + errorCode + " - " + errorMessage);
-    }
-});
-```
-
-### 3.3 监听播放过程中的状态和最终错误
-
-`PlaybackStartCallback` 只负责一次性启动结果。
-
-如果需要监听播放过程中发生的断流恢复失败、native 最终错误态、状态变更，应注册 `StreamEventCallback`：
-
-```java
-FFmpegRTSPLibrary.setStreamEventCallback(streamId, new FFmpegCallbacks.StreamEventCallback() {
-    @Override
-    public void onError(int streamId, int errorCode, String errorMessage) {
-        StreamErrorCode code = StreamErrorCode.fromValue(errorCode);
-        Log.e(TAG, "流错误: " + code + ", msg=" + errorMessage);
-
-        if (code == StreamErrorCode.RECONNECTION_FAILED ||
-            code == StreamErrorCode.CLEANUP_FAILED) {
-            // 彻底断流或 native 清理未收敛，当前流已无法继续恢复
-        }
-    }
-
-    @Override
-    public void onStateChanged(int streamId, int stateCode) {
-        StreamStateCode state = StreamStateCode.fromValue(stateCode);
-        Log.i(TAG, "流状态变更: " + state);
-
-        if (state == StreamStateCode.ERROR) {
-            // 当前流已进入错误态
-        }
-    }
-});
-```
-
-#### 清除监听
-
-```java
-FFmpegRTSPLibrary.clearStreamEventCallback(streamId);
-```
-
-#### 使用说明
-
-- 回调触发线程：子线程，如需更新 UI 请切到主线程。
-- `onError(...)` 用于接收 native 最终错误结果，例如 `RECONNECTION_FAILED`、`CLEANUP_FAILED`。
-- `onStateChanged(...)` 用于接收流状态变化，例如 `PLAYING`、`PAUSED`、`ERROR`。
-- 建议在创建流后尽早注册，在销毁流前或页面退出时主动清除。
-
----
-
-## 四、Surface 管理
-
-### 4.1 设置 Surface
-
-```java
-Surface surface = surfaceView.getHolder().getSurface();
-int result = FFmpegRTSPLibrary.setSurface(streamId, surface);
-// result: 0=成功, -1=失败
-```
-
-### 4.2 Surface 生命周期回调
-
-```java
-@Override
-public void surfaceCreated(SurfaceHolder holder) {
-    if (currentStreamId >= 0) {
-        FFmpegRTSPLibrary.onSurfaceCreated(currentStreamId, holder.getSurface());
-    }
-}
-
-@Override
-public void surfaceDestroyed(SurfaceHolder holder) {
-    if (currentStreamId >= 0) {
-        FFmpegRTSPLibrary.onSurfaceDestroyed(currentStreamId);
-    }
-}
-```
-
-## 五、截图功能
-
-### 5.1 快速截图（默认参数）
-
-```java
-FFmpegRTSPLibrary.captureFrameAsync(streamId, new FFmpegCallbacks.FrameCaptureCallback() {
-    @Override
-    public void onCaptureSuccess(int streamId, FrameCaptureResult result) {
-        byte[] jpegBytes = result.getImageBytes(); // 默认返回 JPEG bytes（quality=92）
-        Log.i(TAG, "截图成功: " + result.getWidth() + "x" + result.getHeight());
-    }
-
-    @Override
-    public void onCaptureError(int streamId, int errorCode, String errorMessage) {
-        Log.e(TAG, "截图失败: " + errorCode + " - " + errorMessage);
-    }
-});
-```
-
-### 5.2 自定义截图参数
+### 6.2 使用自定义截图请求
 
 ```java
 FrameCaptureRequest request = new FrameCaptureRequest.Builder()
-        .targetWidth(960)                   // 可选，0=自动按视频分辨率
-        .quality(90)                        // JPEG/PNG 压缩质量（PNG 忽略质量）
-        .timeoutMs(2000)                    // 截图超时
+        .targetWidth(960)
+        .quality(90)
+        .timeoutMs(2000)
         .imageFormat(FrameCaptureRequest.ImageFormat.JPEG)
-        .outputPath("/sdcard/Movies/capture_01.jpg") // 可选，保存文件
-        .returnBytes(false)                 // 是否回传字节数组
-        .returnBitmap(false)                // 是否回传 Bitmap
+        .outputPath("/sdcard/Movies/capture_01.jpg")
+        .returnBytes(false)
+        .returnBitmap(false)
         .build();
 
-FFmpegRTSPLibrary.captureFrameAsync(streamId, request, callback);
-```
-
-### 5.3 显式指定 Surface（多 Surface 切换场景）
-
-```java
-Surface surface = surfaceView.getHolder().getSurface();
-FFmpegRTSPLibrary.captureFrameAsync(streamId, surface, request, callback);
-```
-
-### 5.4 结果对象（FrameCaptureResult）
-
-- `getWidth()/getHeight()`: 截图尺寸
-- `getTimestampMs()`: 截图时间（毫秒）
-- `getFramePtsNs()`: 帧时间戳（纳秒）
-- `getOutputPath()`: 文件保存路径（设置了 `outputPath` 时有值）
-- `getImageBytes()`: 编码后图片 bytes（由 `returnBytes` 决定是否返回）
-- `getBitmap()`: `Bitmap`（由 `returnBitmap` 决定是否返回）
-- `recycleBitmap()`: 主动释放 Bitmap 内存
-
-### 5.5 错误码
-
-错误码常量定义在 `com.jxj.ffmpegrtsp.lib.capture.FrameCaptureErrorCode`。
-
-- `CAPTURE_ERROR_INVALID_ARGUMENT (-20001)`: 参数非法
-- `CAPTURE_ERROR_UNSUPPORTED (-20002)`: 当前设备或环境不支持截图
-- `CAPTURE_ERROR_SURFACE_NOT_READY (-20003)`: Surface 未就绪或失效
-- `CAPTURE_ERROR_CAPTURE_IN_PROGRESS (-20004)`: 同一流已有截图进行中
-- `CAPTURE_ERROR_PIXEL_COPY_FAILED (-20005)`: 系统截图失败
-- `CAPTURE_ERROR_IO_FAILED (-20006)`: 文件写入或编码失败
-- `CAPTURE_ERROR_TIMEOUT (-20007)`: 截图超时
-- `CAPTURE_ERROR_INTERNAL (-20008)`: 其他内部错误
-
-### 5.6 使用建议
-
-- 回调在线程：主线程（UI 线程）回调，便于直接更新 UI。
-- 若设置 `returnBitmap(true)`，Bitmap 生命周期由调用方管理，可调用 `result.recycleBitmap()` 释放内存。
-- 仅保存文件时建议 `returnBytes(false) + returnBitmap(false)`，可降低 Java 堆峰值。
-- 高分辨率设备建议设置 `targetWidth`（如 960/1280），避免单次截图内存突增。
-- 使用 `captureFrameAsync(streamId, surface, request, callback)` 时，需确保 `Surface` 已就绪。
-
----
-
-## 六、录制功能
-
-### 6.1 开始录制
-
-```java
-FFmpegRTSPLibrary.startRecordingAsync(streamId, "/sdcard/record.mp4",
-    new FFmpegCallbacks.RecordingStartCallback() {
-        @Override
-        public void onRecordingStarted(int streamId, String outputPath) {
-            Log.i(TAG, "录制开始: " + outputPath);
-        }
-
-        @Override
-        public void onRecordingError(int streamId, int errorCode, String errorMessage) {
-            Log.e(TAG, "录制失败: " + errorCode + " - " + errorMessage);
-        }
-    });
-```
-
-### 6.2 停止录制
-
-```java
-FFmpegRTSPLibrary.stopRecordingAsync(streamId, new FFmpegCallbacks.RecordingStopCallback() {
-    @Override
-    public void onRecordingStopped(int streamId) {
-        Log.i(TAG, "录制停止");
-    }
-
-    @Override
-    public void onRecordingError(int streamId, int errorCode, String errorMessage) {
-        Log.e(TAG, "停止录制失败: " + errorCode + " - " + errorMessage);
-    }
+player.captureFrame(request, result -> {
+    Log.i(TAG, "截图成功: " + result.getOutputPath());
 });
 ```
 
+### 6.3 同时处理成功和失败
+
+```java
+player.captureFrame(
+        request,
+        result -> Log.i(TAG, "截图成功"),
+        (errorCode, errorMessage) ->
+                Log.e(TAG, "截图失败: " + errorCode + ", " + errorMessage)
+);
+```
+
+### 6.4 `FrameCaptureRequest` 常用字段
+
+- `targetWidth(int)`
+  目标宽度，传 `0` 表示自动按原视频尺寸计算。
+- `targetHeight(int)`
+  目标高度，传 `0` 表示自动按原视频尺寸计算。
+- `quality(int)`
+  编码质量，范围 `1~100`。
+- `timeoutMs(int)`
+  截图超时时间。
+- `outputPath(String)`
+  输出文件路径。
+- `returnBitmap(boolean)`
+  是否返回 `Bitmap`。
+- `returnBytes(boolean)`
+  是否返回图片字节数组。
+- `imageFormat(ImageFormat)`
+  图片格式，目前支持 `JPEG / PNG`。
+
+### 6.5 `FrameCaptureResult` 常用字段
+
+- `getWidth() / getHeight()`
+  截图尺寸。
+- `getTimestampMs()`
+  截图时间，毫秒。
+- `getFramePtsNs()`
+  帧时间戳，纳秒。
+- `getOutputPath()`
+  输出路径。
+- `getImageBytes()`
+  图片字节数组。
+- `getBitmap()`
+  返回的位图。
+- `getCaptureBackend()`
+  截图后端，可能为 `OPENGL_FBO / SOFTWARE_CPU / PIXEL_COPY / UNKNOWN`。
+- `getCaptureMode()`
+  截图模式，可能为 `NATIVE_PIPELINE / PIXEL_COPY`。
+- `recycleBitmap()`
+  主动释放 Bitmap 内存。
+
+### 6.6 截图错误码
+
+错误码定义在 `FrameCaptureErrorCode`：
+
+- `CAPTURE_ERROR_INVALID_ARGUMENT (-20001)`
+- `CAPTURE_ERROR_UNSUPPORTED (-20002)`
+- `CAPTURE_ERROR_SURFACE_NOT_READY (-20003)`
+- `CAPTURE_ERROR_CAPTURE_IN_PROGRESS (-20004)`
+- `CAPTURE_ERROR_PIXEL_COPY_FAILED (-20005)`
+- `CAPTURE_ERROR_IO_FAILED (-20006)`
+- `CAPTURE_ERROR_TIMEOUT (-20007)`
+- `CAPTURE_ERROR_INTERNAL (-20008)`
+
+### 6.7 使用建议
+
+- 若仅需落盘，建议使用 `returnBytes(false)` 和 `returnBitmap(false)`，降低 Java 堆峰值
+- 高分辨率设备建议显式设置 `targetWidth`
+- `Bitmap` 如果不再使用，建议调用 `result.recycleBitmap()`
+
 ---
 
-## 七、YUV 数据处理
+## 七、录制功能
 
-> **注意**：YUV 数据处理功能仅在**软件解码模式**下可用。
+### 7.1 开始录制
 
-### 7.1 注册 YUV 处理器
+```java
+player.startRecording("/sdcard/record.mp4");
+```
+
+可配合事件监听：
+
+```java
+player.setOnRecordingStarted(outputPath -> {
+    Log.i(TAG, "录制开始: " + outputPath);
+});
+```
+
+### 7.2 停止录制
+
+```java
+player.stopRecording();
+```
+
+可配合事件监听：
+
+```java
+player.setOnRecordingStopped(() -> {
+    Log.i(TAG, "录制停止");
+});
+```
+
+### 7.3 录制补充说明
+
+- 重复调用 `startRecording()`，在当前实现下会安全返回
+- 如果调用 `stop()`，当前流上的录制也会一并停止
+- 如果调用 `release()`，录制状态也会被清理
+
+---
+
+## 八、YUV 数据处理
+
+> 注意：YUV 数据处理功能仅在软件解码模式下可用。  
+> 建议创建播放器时使用 `useSoftwareDecode(true)`。
+
+### 8.1 注册处理器
 
 ```java
 IYUVFrameProcessor processor = new IYUVFrameProcessor() {
     @Override
     public int getPriority() {
-        return 100; // 优先级，数值越小优先级越高
+        return 100;
     }
 
-    @Override
-    public YUVProcessMode getProcessMode() {
-        return YUVProcessMode.OBSERVE_ONLY; // 只读观察模式
-    }
-
-    @Override
-    public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
-        // frame.yBuffer, frame.uBuffer, frame.vBuffer: DirectByteBuffer（零拷贝）
-        // frame.width, frame.height: 分辨率
-        // frame.pts: 时间戳（微秒）
-        // frame.frameIndex: 帧序号
-        
-        // 处理逻辑...
-        
-        return YUVProcessResult.passthrough(); // 透传，不影响渲染
-    }
-
-    @Override
-    public void onRegistered(int streamId) {
-        Log.i(TAG, "处理器已注册: streamId=" + streamId);
-    }
-
-    @Override
-    public void onUnregistered(int streamId) {
-        Log.i(TAG, "处理器已注销: streamId=" + streamId);
-    }
-};
-
-boolean success = FFmpegRTSPLibrary.registerYUVProcessor(streamId, processor);
-```
-
-### 7.2 处理模式说明
-
-#### OBSERVE_ONLY（只读观察）
-
-```java
-@Override
-public YUVProcessMode getProcessMode() {
-    return YUVProcessMode.OBSERVE_ONLY;
-}
-
-@Override
-public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
-    // AI 分析、数据统计等
-    // 返回透传，不影响原始渲染
-    return YUVProcessResult.passthrough();
-}
-```
-
-#### PROCESS_AND_RENDER（处理并渲染）
-
-```java
-@Override
-public YUVProcessMode getProcessMode() {
-    return YUVProcessMode.PROCESS_AND_RENDER;
-}
-
-@Override
-public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
-    // 应用滤镜、美颜等效果
-    ByteBuffer processedY = applyFilter(frame.yBuffer);
-    ByteBuffer processedU = applyFilter(frame.uBuffer);
-    ByteBuffer processedV = applyFilter(frame.vBuffer);
-    
-    // 返回处理后的数据，替换原始渲染
-    return YUVProcessResult.renderProcessed(processedY, processedU, processedV);
-}
-```
-
-#### CUSTOM_RENDER_ONLY（自定义渲染）
-
-```java
-@Override
-public YUVProcessMode getProcessMode() {
-    return YUVProcessMode.CUSTOM_RENDER_ONLY;
-}
-
-@Override
-public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
-    // 自定义 OpenGL 渲染
-    glRenderer.updateTexture(frame.yBuffer, frame.uBuffer, frame.vBuffer);
-    
-    // 跳过内置渲染
-    return YUVProcessResult.skipRender();
-}
-```
-
-### 7.3 注销 YUV 处理器
-
-```java
-boolean success = FFmpegRTSPLibrary.unregisterYUVProcessor(streamId, processor);
-```
-
-### 7.4 清空所有 YUV 处理器
-
-```java
-FFmpegRTSPLibrary.clearYUVProcessors(streamId);
-```
-
-### 7.5 内置渲染控制
-
-#### 禁用内置渲染
-
-```java
-FFmpegRTSPLibrary.setBuiltinRenderEnabled(streamId, false);
-```
-
-#### 检查内置渲染状态
-
-```java
-boolean enabled = FFmpegRTSPLibrary.isBuiltinRenderEnabled(streamId);
-```
-
-#### 获取处理器数量
-
-```java
-int count = FFmpegRTSPLibrary.getYUVProcessorCount(streamId);
-```
-
-### 7.6 异步 YUV 处理
-
-对于耗时操作（如 AI 分析、复杂图像处理），可以使用 `IAsyncYUVProcessor` 接口，避免阻塞解码线程。
-
-```java
-IAsyncYUVProcessor asyncProcessor = new IAsyncYUVProcessor() {
     @Override
     public YUVProcessMode getProcessMode() {
         return YUVProcessMode.OBSERVE_ONLY;
@@ -511,677 +466,548 @@ IAsyncYUVProcessor asyncProcessor = new IAsyncYUVProcessor() {
 
     @Override
     public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
-        // 同步快速返回（不阻塞解码线程）
+        return YUVProcessResult.passthrough();
+    }
+};
+
+boolean success = player.registerYuvProcessor(processor);
+```
+
+### 8.2 注销处理器
+
+```java
+boolean success = player.unregisterYuvProcessor(processor);
+```
+
+### 8.3 清空全部处理器
+
+```java
+player.clearYuvProcessors();
+```
+
+### 8.4 处理模式
+
+#### `OBSERVE_ONLY`
+
+适合 AI 分析、统计、截图辅助等只读场景：
+
+```java
+return YUVProcessResult.passthrough();
+```
+
+#### `PROCESS_AND_RENDER`
+
+适合滤镜、美颜、水印等处理后再渲染的场景：
+
+```java
+return YUVProcessResult.renderProcessed(processedY, processedU, processedV);
+```
+
+#### `CUSTOM_RENDER_ONLY`
+
+适合完全自定义渲染，跳过内置渲染：
+
+```java
+return YUVProcessResult.skipRender();
+```
+
+### 8.5 异步处理器
+
+耗时操作可以实现 `IAsyncYUVProcessor`：
+
+```java
+IAsyncYUVProcessor asyncProcessor = new IAsyncYUVProcessor() {
+    @Override
+    public int getPriority() {
+        return 20;
+    }
+
+    @Override
+    public YUVProcessMode getProcessMode() {
+        return YUVProcessMode.OBSERVE_ONLY;
+    }
+
+    @Override
+    public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
         return YUVProcessResult.passthrough();
     }
 
     @Override
     public CompletableFuture<YUVProcessResult> processFrameAsync(YUVFrameInfo frame) {
-        // 异步处理（在独立线程执行，不阻塞解码线程）
         return CompletableFuture.supplyAsync(() -> {
-            // 执行耗时AI分析（如人脸检测、物体识别）
-            List<FaceRect> faces = detectFaces(frame);
-            
-            // 更新UI（切换到主线程）
-            new Handler(Looper.getMainLooper()).post(() -> {
-                updateFaceOverlay(faces);
-            });
-            
-            return YUVProcessResult.passthroughWithMetadata(faces);
+            return YUVProcessResult.passthroughWithMetadata("done");
         });
     }
 
     @Override
     public long getAsyncTimeout() {
-        return 2000; // 异步处理超时时间（毫秒），默认1000ms
-    }
-
-    @Override
-    public void onAsyncProcessComplete(int streamId, long frameIndex, YUVProcessResult result) {
-        Log.i(TAG, "异步处理完成: frameIndex=" + frameIndex);
-    }
-
-    @Override
-    public void onAsyncProcessError(int streamId, long frameIndex, Throwable error) {
-        Log.e(TAG, "异步处理失败: frameIndex=" + frameIndex, error);
+        return 2000;
     }
 };
 
-// 注册异步处理器
-FFmpegRTSPLibrary.registerYUVProcessor(streamId, asyncProcessor);
+player.registerYuvProcessor(asyncProcessor);
 ```
 
-**注意事项**：
-- `onProcessFrame()` 仍会被调用，应快速返回
-- `processFrameAsync()` 在独立线程执行，不会阻塞解码
-- 超时任务会被自动取消
-- 异步处理结果不会影响渲染（除非在回调中手动处理）
+说明：
 
-### 7.7 YUV 性能统计
+- `onProcessFrame()` 仍然会先被调用，应快速返回
+- `processFrameAsync()` 在独立线程执行
+- 异步任务超时后会被取消
+
+### 8.6 内置渲染控制
 
 ```java
-// 获取性能统计
-FFmpegRTSPLibrary.PerformanceStats stats = 
-    FFmpegRTSPLibrary.getYUVPerformanceStats(streamId);
-if (stats != null) {
-    Log.i(TAG, "处理帧数: " + stats.totalFramesProcessed);
-    Log.i(TAG, "平均处理时间: " + stats.avgProcessingTimeMs + "ms");
-    Log.i(TAG, "最大处理时间: " + stats.maxProcessingTimeMs + "ms");
-    Log.i(TAG, "异步任务提交数: " + stats.asyncTasksSubmitted);
-    Log.i(TAG, "异步任务完成数: " + stats.asyncTasksCompleted);
-}
-
-// 获取内存统计
-FFmpegRTSPLibrary.MemoryStats memory = 
-    FFmpegRTSPLibrary.getYUVMemoryStats(streamId);
-if (memory != null) {
-    Log.i(TAG, "缓冲区池大小: " + memory.bufferPoolSize);
-    Log.i(TAG, "DirectBuffer数量: " + memory.directBufferCount);
-}
-
-// 重置性能统计
-FFmpegRTSPLibrary.resetYUVPerformanceStats(streamId);
+player.setBuiltinRenderEnabled(false);
+boolean enabled = player.isBuiltinRenderEnabled();
+int count = player.getYuvProcessorCount();
 ```
+
+### 8.7 `YUVFrameInfo` 常用字段
+
+- `streamId`
+- `width / height`
+- `yStride / uvStride`
+- `pts`
+- `frameIndex`
+- `format`
+- `yBuffer / uBuffer / vBuffer`
+
+注意：
+
+- `yBuffer/uBuffer/vBuffer` 是 `DirectByteBuffer`
+- 这些 buffer 仅在回调期间有效
+- 如果需要长期持有，请复制数据或调用转换方法
+
+### 8.8 YUV 统计
+
+```java
+YuvPerformanceStats perfStats = player.getYuvPerformanceStats();
+YuvMemoryStats memoryStats = player.getYuvMemoryStats();
+player.resetYuvPerformanceStats();
+```
+
+`YuvPerformanceStats` 字段：
+
+- `totalFramesProcessed`
+- `totalJniCalls`
+- `avgProcessingTimeMs`
+- `maxProcessingTimeMs`
+- `asyncTasksSubmitted`
+- `asyncTasksCompleted`
+- `cacheHits`
+- `cacheMisses`
+
+`YuvMemoryStats` 字段：
+
+- `bufferPoolSize`
+- `directBufferCount`
+- `javaObjectCount`
+- `totalMemory`
 
 ---
 
-## 八、画面变换管理
+## 九、画面变换
 
-> **注意**：画面变换功能仅在**软件解码模式**下可用。
+> 注意：画面变换功能通常要求软件解码模式。  
+> 即在创建播放器时使用 `useSoftwareDecode(true)`。
 
-### 8.1 画面旋转
+`VideoTransformManager` 仍然是独立扩展模块，但调用方式建议基于 `player.getStreamId()`。
 
-```java
-import com.jxj.ffmpegrtsp.lib.transform.VideoTransformManager;
-
-// 设置旋转角度（枚举方式）
-VideoTransformManager.setRotation(streamId, VideoTransformManager.Rotation.ROTATION_90);
-
-// 设置旋转角度（度数方式）
-VideoTransformManager.setRotationDegrees(streamId, 90); // 0/90/180/270
-
-// 获取当前旋转角度
-VideoTransformManager.Rotation rotation = VideoTransformManager.getRotation(streamId);
-
-// 快速旋转到下一个角度（循环：0° -> 90° -> 180° -> 270° -> 0°）
-VideoTransformManager.Rotation next = VideoTransformManager.rotateNext(streamId);
-```
-
-**旋转角度枚举**：
-- `ROTATION_0`: 不旋转
-- `ROTATION_90`: 顺时针旋转 90 度
-- `ROTATION_180`: 旋转 180 度
-- `ROTATION_270`: 顺时针旋转 270 度（逆时针 90 度）
-
-### 8.2 水平镜像
+### 9.1 旋转
 
 ```java
-// 设置水平镜像（常用于前置摄像头，实现左右翻转）
-VideoTransformManager.setMirrorHorizontal(streamId, true);
-
-// 获取水平镜像状态
-boolean isMirrored = VideoTransformManager.getMirrorHorizontal(streamId);
-
-// 切换水平镜像状态
-boolean newState = VideoTransformManager.toggleMirror(streamId);
-```
-
-### 8.3 垂直翻转
-
-```java
-// 设置垂直翻转
-VideoTransformManager.setFlipVertical(streamId, true);
-
-// 获取垂直翻转状态
-boolean isFlipped = VideoTransformManager.getFlipVertical(streamId);
-
-// 切换垂直翻转状态
-boolean newState = VideoTransformManager.toggleFlip(streamId);
-```
-
-### 8.4 缩放模式
-
-```java
-// 设置缩放模式
-VideoTransformManager.setScaleType(streamId, VideoTransformManager.ScaleType.FIT_CENTER);
-
-// 获取当前缩放模式
-VideoTransformManager.ScaleType scaleType = VideoTransformManager.getScaleType(streamId);
-```
-
-**缩放模式枚举**：
-- `FIT_CENTER`: 保持比例居中（可能有黑边）
-- `FIT_XY`: 拉伸填满（可能变形）
-- `CENTER_CROP`: 保持比例裁剪填满
-- `CENTER_INSIDE`: 保持比例完整显示
-
-### 8.5 电子放大
-
-```java
-// 设置电子放大（监控场景常用，用于区域放大查看细节）
-// zoomFactor: 放大倍数（1.0=原始，2.0=2倍，最大8.0）
-// centerX, centerY: 放大中心点坐标（0.0-1.0，0.5为画面中心）
-VideoTransformManager.setZoom(streamId, 2.0f, 0.5f, 0.5f);
-
-// 使用画面中心放大
-VideoTransformManager.setZoom(streamId, 2.0f);
-```
-
-### 8.6 重置画面变换
-
-```java
-// 重置所有画面变换为默认值
-VideoTransformManager.resetTransform(streamId);
-```
-
-### 8.7 OSD 叠加（监控场景）
-
-```java
-// 设置通道名称（如"大门入口"、"一楼大厅"）
-VideoTransformManager.setChannelName(streamId, "大门入口");
-
-// 设置是否显示时间戳
-VideoTransformManager.setShowTimestamp(streamId, true);
-
-// 设置是否显示录制指示器（录制时显示红色圆点）
-VideoTransformManager.setShowRecordingIndicator(streamId, true);
-
-// 设置报警闪烁（报警时画面边框闪烁）
-VideoTransformManager.setAlarmBlink(streamId, true);
-```
-
----
-
-## 九、统计和状态查询
-
-### 9.1 获取流统计信息
-
-```java
-String statsJson = FFmpegRTSPLibrary.getStreamStats(streamId);
-// 返回 JSON 格式的统计信息字符串
-```
-
-### 9.2 获取活跃流数量
-
-```java
-int count = FFmpegRTSPLibrary.getActiveStreamCount();
-```
-
----
-
-## 十、生命周期管理
-
-### 10.1 应用前后台切换
-
-```java
-@Override
-protected void onPause() {
-    super.onPause();
-    FFmpegRTSPLibrary.onAppBackground();
-}
-
-@Override
-protected void onResume() {
-    super.onResume();
-    FFmpegRTSPLibrary.onAppForeground();
-}
-```
-
-### 10.2 Activity 销毁时清理
-
-```java
-@Override
-protected void onDestroy() {
-    super.onDestroy();
-    FFmpegRTSPLibrary.destroyAllStreamsAsync();
-}
-```
-
----
-
-## 十一、配置管理
-
-### 11.1 设置日志级别
-
-```java
-// 日志级别：0=VERBOSE, 1=DEBUG, 2=INFO, 3=WARN, 4=ERROR
-FFmpegRTSPLibrary.setLogLevel(2);
-```
-
-### 11.2 启用/禁用日志
-
-```java
-FFmpegRTSPLibrary.enableLogging(true);  // 启用日志
-FFmpegRTSPLibrary.enableLogging(false); // 禁用日志
-```
-
----
-
-## 十二、数据模型
-
-### 12.1 StreamConfig
-
-流配置类，使用 Builder 模式创建。
-
-**字段说明**：
-
-- `url`: 流地址（必需）
-- `useSoftwareDecode`: 是否使用软件解码（默认 false）
-- `audioEnabled`: 是否启用音频（默认 false）
-- `transportProtocol`: 传输协议（AUTO/TCP/UDP/MULTICAST，默认 AUTO）
-- `bufferSize`: 缓冲区大小（字节，默认 4096）
-- `timeoutMs`: 超时时间（毫秒，默认 10000）
-- `enableFastSeek`: 低延迟模式下是否注入 `fflags=fastseek`（默认 true，仅 RTSP 协议白名单生效）
-- `proxyUrl`: 代理URL（可选）
-- `proxyUsername`: 代理用户名（可选）
-- `proxyPassword`: 代理密码（可选）
-- `enableKeepAlive`: 是否启用Keep-Alive（默认 true）
-- `keepAliveInterval`: Keep-Alive间隔（秒，默认 30）
-- `rendererType`: 渲染器类型（AUTO/SOFTWARE/OPENGL，默认 AUTO）
-- `latencyMode`: 延迟模式（BALANCED/ULTRA_LOW_LATENCY，默认 ULTRA_LOW_LATENCY）
-- `clockPolicy`: 主时钟策略（AUTO/AUDIO_MASTER/VIDEO_MASTER，默认 AUTO）
-- `audioInitBufferMs`: 音频初始化缓冲（毫秒，范围 20~1000，默认 200）
-
-**枚举类型**：
-
-```java
-// 传输协议
-StreamConfig.TransportProtocol.AUTO
-StreamConfig.TransportProtocol.TCP
-StreamConfig.TransportProtocol.UDP
-StreamConfig.TransportProtocol.MULTICAST
-
-// 渲染器类型
-StreamConfig.RendererType.AUTO      // 自动选择
-StreamConfig.RendererType.SOFTWARE  // 软件渲染
-StreamConfig.RendererType.OPENGL    // OpenGL ES 渲染
-
-// 延迟模式
-StreamConfig.LatencyMode.BALANCED           // 平衡模式
-StreamConfig.LatencyMode.ULTRA_LOW_LATENCY  // 极低延迟模式（视频优先）
-
-// 主时钟策略
-StreamConfig.ClockPolicy.AUTO         // 自动（低延迟模式下偏视频主时钟）
-StreamConfig.ClockPolicy.AUDIO_MASTER // 音频主时钟
-StreamConfig.ClockPolicy.VIDEO_MASTER // 视频主时钟
-```
-
-**低延迟配置建议**：
-
-- 低延迟优先（推荐）：`latencyMode(ULTRA_LOW_LATENCY) + clockPolicy(VIDEO_MASTER) + audioInitBufferMs(60~120)`
-- 平衡稳定：`latencyMode(BALANCED) + clockPolicy(AUTO) + audioInitBufferMs(150~250)`
-
-**示例（低延迟优先）**：
-
-```java
-StreamConfig config = new StreamConfig.Builder(url)
-        .audioEnabled(false) // 整体默认关闭，按需开启
-        .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY)
-        .clockPolicy(StreamConfig.ClockPolicy.VIDEO_MASTER)
-        .audioInitBufferMs(80)
-        .build();
-```
-
-### 12.2 VideoInfo
-
-视频信息类。
-
-```java
-public class VideoInfo {
-    public final int width;    // 视频宽度
-    public final int height;   // 视频高度
-    public final int fps;      // 视频帧率
-    public final String codec; // 视频编码格式
-}
-```
-
-### 12.3 YUVFrameInfo
-
-YUV 帧信息类。
-
-```java
-public final class YUVFrameInfo {
-    public final int streamId;        // 流ID
-    public final int width;           // 视频宽度
-    public final int height;          // 视频高度
-    public final int yStride;         // Y平面步长
-    public final int uvStride;        // UV平面步长
-    public final long pts;             // 展示时间戳（微秒）
-    public final long frameIndex;      // 帧序号
-    public final YUVPixelFormat format; // 像素格式
-    public final ByteBuffer yBuffer;   // Y平面数据（DirectByteBuffer）
-    public final ByteBuffer uBuffer;   // U平面数据（DirectByteBuffer）
-    public final ByteBuffer vBuffer;   // V平面数据（DirectByteBuffer，NV12/NV21为null）
-    
-    // 便捷方法
-    public byte[] copyYData();         // 复制Y数据
-    public byte[] copyUData();         // 复制U数据
-    public byte[] copyVData();         // 复制V数据
-    public boolean isPlanar();         // 是否为平面格式（YUV420P）
-    public boolean isSemiPlanar();     // 是否为半平面格式（NV12/NV21）
-}
-```
-
-### 12.4 YUVProcessMode
-
-YUV 处理模式枚举。
-
-```java
-public enum YUVProcessMode {
-    OBSERVE_ONLY,        // 只读观察模式
-    PROCESS_AND_RENDER,  // 处理并渲染模式
-    CUSTOM_RENDER_ONLY   // 自定义渲染模式
-}
-```
-
-### 12.5 YUVProcessResult
-
-YUV 处理结果类。
-
-```java
-// 静态工厂方法
-YUVProcessResult.passthrough()                    // 透传
-YUVProcessResult.passthroughWithMetadata(metadata) // 透传+元数据
-YUVProcessResult.skipRender()                     // 跳过渲染
-YUVProcessResult.renderProcessed(y, u, v)        // 使用处理后数据渲染
-```
-
-### 12.6 IAsyncYUVProcessor
-
-异步 YUV 处理器接口，扩展 `IYUVFrameProcessor`。
-
-```java
-public interface IAsyncYUVProcessor extends IYUVFrameProcessor {
-    // 异步处理 YUV 帧（在独立线程执行）
-    CompletableFuture<YUVProcessResult> processFrameAsync(YUVFrameInfo frame);
-    
-    // 是否支持异步处理（默认 true）
-    default boolean supportsAsync() { return true; }
-    
-    // 异步处理超时时间（毫秒，默认 1000）
-    default long getAsyncTimeout() { return 1000; }
-    
-    // 异步处理完成回调（可选）
-    default void onAsyncProcessComplete(int streamId, long frameIndex, YUVProcessResult result) {}
-    
-    // 异步处理失败回调（可选）
-    default void onAsyncProcessError(int streamId, long frameIndex, Throwable error) {}
-}
-```
-
-### 12.7 VideoTransformManager
-
-画面变换管理器类。
-
-**旋转角度枚举**：
-```java
-VideoTransformManager.Rotation.ROTATION_0    // 0度
-VideoTransformManager.Rotation.ROTATION_90   // 90度
-VideoTransformManager.Rotation.ROTATION_180 // 180度
-VideoTransformManager.Rotation.ROTATION_270 // 270度
-```
-
-**缩放模式枚举**：
-```java
-VideoTransformManager.ScaleType.FIT_CENTER      // 保持比例居中
-VideoTransformManager.ScaleType.FIT_XY          // 拉伸填满
-VideoTransformManager.ScaleType.CENTER_CROP     // 保持比例裁剪填满
-VideoTransformManager.ScaleType.CENTER_INSIDE   // 保持比例完整显示
-```
-
-### 12.8 FFmpegCallbacks
-
-回调接口集合。
-
-```java
-// 播放开始回调
-FFmpegCallbacks.PlaybackStartCallback {
-    void onPlaybackStarted(int streamId, VideoInfo videoInfo);
-    void onPlaybackError(int streamId, int errorCode, String errorMessage);
-}
-
-// 播放停止回调
-FFmpegCallbacks.PlaybackStopCallback {
-    void onPlaybackStopped(int streamId);
-    void onPlaybackError(int streamId, int errorCode, String errorMessage);
-}
-
-// 录制开始回调
-FFmpegCallbacks.RecordingStartCallback {
-    void onRecordingStarted(int streamId, String outputPath);
-    void onRecordingError(int streamId, int errorCode, String errorMessage);
-}
-
-// 录制停止回调
-FFmpegCallbacks.RecordingStopCallback {
-    void onRecordingStopped(int streamId);
-    void onRecordingError(int streamId, int errorCode, String errorMessage);
-}
-
-// 流URL切换回调
-FFmpegCallbacks.StreamChangeCallback {
-    void onStreamChanged(int streamId, String newUrl);
-    void onStreamChangeError(int streamId, int errorCode, String errorMessage);
-}
-
-// 流事件回调（播放过程中的状态/最终错误）
-FFmpegCallbacks.StreamEventCallback {
-    void onError(int streamId, int errorCode, String errorMessage);
-    void onStateChanged(int streamId, int stateCode);
-}
-```
-
-### 12.9 PerformanceStats
-
-性能统计信息。
-
-```java
-public static class PerformanceStats {
-    public long totalFramesProcessed;    // 总处理帧数
-    public long totalJniCalls;          // 总JNI调用次数
-    public double avgProcessingTimeMs;   // 平均处理时间（毫秒）
-    public double maxProcessingTimeMs;   // 最大处理时间（毫秒）
-    public long asyncTasksSubmitted;    // 异步任务提交数
-    public long asyncTasksCompleted;    // 异步任务完成数
-    public long cacheHits;               // 缓存命中数
-    public long cacheMisses;            // 缓存未命中数
-}
-```
-
-### 12.10 MemoryStats
-
-内存统计信息。
-
-```java
-public static class MemoryStats {
-    public long bufferPoolSize;      // 缓冲区池大小
-    public int directBufferCount;    // DirectBuffer数量
-    public int javaObjectCount;      // Java对象数量
-    public long totalMemory;         // 总内存
-}
-```
-
----
-
-## 完整示例
-
-### 基础播放示例
-
-```java
-// 1. 创建流
-int streamId = FFmpegRTSPLibrary.createStream(
-        new StreamConfig.Builder("rtsp://your-server/stream").build()
+VideoTransformManager.setRotation(
+        player.getStreamId(),
+        VideoTransformManager.Rotation.ROTATION_90
 );
-
-// 2. 设置Surface
-Surface surface = surfaceView.getHolder().getSurface();
-FFmpegRTSPLibrary.setSurface(streamId, surface);
-
-// 3. 开始播放
-FFmpegRTSPLibrary.startPlayAsync(streamId, new FFmpegCallbacks.PlaybackStartCallback() {
-    @Override
-    public void onPlaybackStarted(int streamId, VideoInfo videoInfo) {
-        Log.i(TAG, "播放成功: " + videoInfo);
-    }
-
-    @Override
-    public void onPlaybackError(int streamId, int errorCode, String errorMessage) {
-        Log.e(TAG, "播放失败: " + errorMessage);
-    }
-});
-
-// 4. 停止播放
-FFmpegRTSPLibrary.stopPlayAsync(streamId, null);
-
-// 5. 销毁流
-FFmpegRTSPLibrary.destroyStreamAsync(streamId);
 ```
 
-### YUV 数据处理示例
+或：
 
 ```java
-// 1. 创建流（必须使用软件解码）
-StreamConfig config = new StreamConfig.Builder(url)
-        .useSoftwareDecode(true)
-        .audioEnabled(false)
-        .build();
-int streamId = FFmpegRTSPLibrary.createStream(config);
-
-// 2. 注册YUV处理器（同步处理）
-IYUVFrameProcessor processor = new IYUVFrameProcessor() {
-    @Override
-    public YUVProcessMode getProcessMode() {
-        return YUVProcessMode.OBSERVE_ONLY;
-    }
-
-    @Override
-    public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
-        // 处理YUV数据（AI分析、统计等）
-        // 注意：避免耗时操作，如需更新UI请切换到主线程
-        
-        return YUVProcessResult.passthrough();
-    }
-};
-FFmpegRTSPLibrary.registerYUVProcessor(streamId, processor);
-
-// 3. 开始播放
-FFmpegRTSPLibrary.startPlayAsync(streamId, null);
+VideoTransformManager.setRotationDegrees(player.getStreamId(), 180);
 ```
 
-### 异步 YUV 处理示例
+### 9.2 镜像与翻转
 
 ```java
-// 1. 创建流（必须使用软件解码）
-StreamConfig config = new StreamConfig.Builder(url)
-        .useSoftwareDecode(true)
-        .audioEnabled(false)
-        .build();
-int streamId = FFmpegRTSPLibrary.createStream(config);
-
-// 2. 注册异步YUV处理器（用于耗时AI分析）
-IAsyncYUVProcessor asyncProcessor = new IAsyncYUVProcessor() {
-    @Override
-    public YUVProcessMode getProcessMode() {
-        return YUVProcessMode.OBSERVE_ONLY;
-    }
-
-    @Override
-    public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
-        // 同步快速返回，不阻塞解码线程
-        return YUVProcessResult.passthrough();
-    }
-
-    @Override
-    public CompletableFuture<YUVProcessResult> processFrameAsync(YUVFrameInfo frame) {
-        // 异步处理耗时操作（在独立线程执行）
-        return CompletableFuture.supplyAsync(() -> {
-            // 执行AI分析（人脸检测、物体识别等）
-            List<FaceRect> faces = detectFaces(frame);
-            
-            // 更新UI（切换到主线程）
-            new Handler(Looper.getMainLooper()).post(() -> {
-                updateFaceOverlay(faces);
-            });
-            
-            return YUVProcessResult.passthroughWithMetadata(faces);
-        });
-    }
-
-    @Override
-    public long getAsyncTimeout() {
-        return 2000; // 超时时间2秒
-    }
-};
-FFmpegRTSPLibrary.registerYUVProcessor(streamId, asyncProcessor);
-
-// 3. 开始播放
-FFmpegRTSPLibrary.startPlayAsync(streamId, null);
+VideoTransformManager.setMirrorHorizontal(player.getStreamId(), true);
+VideoTransformManager.setFlipVertical(player.getStreamId(), true);
 ```
 
-### 画面变换示例
+### 9.3 缩放模式
 
 ```java
-// 1. 创建流（必须使用软件解码）
-int streamId = FFmpegRTSPLibrary.createStream(
-        new StreamConfig.Builder(url)
-                .useSoftwareDecode(true)
-                .build()
+VideoTransformManager.setScaleType(
+        player.getStreamId(),
+        VideoTransformManager.ScaleType.CENTER_CROP
 );
+```
 
-// 2. 设置画面旋转（适配摄像头安装角度）
-VideoTransformManager.setRotationDegrees(streamId, 90);
+### 9.4 电子放大
 
-// 3. 设置水平镜像（前置摄像头左右翻转）
-VideoTransformManager.setMirrorHorizontal(streamId, true);
+```java
+VideoTransformManager.setZoom(player.getStreamId(), 2.0f, 0.5f, 0.5f);
+```
 
-// 4. 设置缩放模式
-VideoTransformManager.setScaleType(streamId, VideoTransformManager.ScaleType.FIT_CENTER);
+### 9.5 重置变换
 
-// 5. 设置电子放大（监控场景）
-VideoTransformManager.setZoom(streamId, 2.0f, 0.5f, 0.5f); // 2倍放大，中心点
-
-// 6. 设置OSD叠加（监控场景）
-VideoTransformManager.setChannelName(streamId, "大门入口");
-VideoTransformManager.setShowTimestamp(streamId, true);
-VideoTransformManager.setShowRecordingIndicator(streamId, true);
-
-// 7. 开始播放
-FFmpegRTSPLibrary.startPlayAsync(streamId, null);
+```java
+VideoTransformManager.resetTransform(player.getStreamId());
 ```
 
 ---
 
-## 注意事项
+## 十、状态与统计
 
-1. **线程安全**：所有回调方法在子线程中调用，如需更新UI请切换到主线程
-2. **YUV数据有效期**：`YUVFrameInfo` 中的 `ByteBuffer` 只在回调期间有效，不要持有引用
-3. **软件解码限制**：YUV 数据处理和画面变换功能仅在软件解码模式下可用
-4. **异步处理**：耗时操作应使用 `IAsyncYUVProcessor`，避免在 `onProcessFrame()` 中执行耗时操作
-5. **Surface生命周期**：建议在 `SurfaceHolder.Callback` 中管理 Surface 的生命周期
-6. **资源清理**：Activity 销毁时务必调用 `destroyAllStreamsAsync()` 释放资源
-7. **异步方法**：推荐使用带 `Async` 后缀的异步方法，避免阻塞UI线程
+### 10.1 获取状态快照
+
+```java
+PlayerStateSnapshot state = player.getState();
+```
+
+常用方法：
+
+- `getStreamId()`
+- `isCreated()`
+- `isReleased()`
+- `hasSurface()`
+- `isPlaying()`
+- `isRecording()`
+- `isOperationPending()`
+- `getStreamStateCode()`
+- `getLastErrorCode()`
+- `getLastErrorMessage()`
+- `getCurrentUrl()`
+- `getLastVideoInfo()`
+
+### 10.2 常用快捷查询
+
+```java
+boolean created = player.isCreated();
+boolean playing = player.isPlaying();
+boolean recording = player.isRecording();
+boolean released = player.isReleased();
+int streamId = player.getStreamId();
+```
+
+### 10.3 获取播放统计
+
+```java
+String stats = player.getStreamStats();
+```
+
+### 10.4 全局静态方法
+
+```java
+StreamPlayer.setLogLevel(level);
+StreamPlayer.enableLogging(true);
+StreamPlayer.onAppBackground();
+StreamPlayer.onAppForeground();
+```
 
 ---
 
-## 错误码说明
+## 十一、数据模型
 
-- `0`: 成功
-- `-1`: 失败（具体错误信息见回调中的 `errorMessage`）
+### 11.1 `VideoInfo`
+
+说明：播放成功后返回的视频基础信息。
+
+```java
+int width = videoInfo.width;
+int height = videoInfo.height;
+int fps = videoInfo.fps;
+String codec = videoInfo.codec;
+```
+
+### 11.2 `PlayerStateSnapshot`
+
+说明：播放器当前状态快照，适合页面层直接驱动 UI。
+
+常用字段含义：
+
+- `getStreamId()`
+  当前流 ID。
+- `isCreated()`
+  底层流是否已创建。
+- `isReleased()`
+  播放器是否已释放。
+- `hasSurface()`
+  当前是否已绑定有效显示面。
+- `isPlaying()`
+  当前是否处于播放中。
+- `isRecording()`
+  当前是否处于录制中。
+- `isOperationPending()`
+  当前是否有异步操作正在执行。
+- `getStreamStateCode()`
+  当前 native 状态码包装值。
+- `getLastErrorCode()`
+  最近一次错误码。
+- `getLastErrorMessage()`
+  最近一次错误信息。
+- `getCurrentUrl()`
+  当前播放源 URL。
+- `getLastVideoInfo()`
+  最近一次拿到的视频信息。
+
+### 11.3 `StreamConfig`
+
+说明：播放配置对象，只有在需要调参时才需要显式构造。
+
+核心字段：
+
+- `getUrl()`
+  播放地址。
+- `isUseSoftwareDecode()`
+  是否软件解码。
+- `isAudioEnabled()`
+  是否启用音频。
+- `getTransportProtocol()`
+  传输协议。
+- `getBufferSize()`
+  缓冲区大小。
+- `getTimeoutMs()`
+  超时时间。
+- `isEnableFastSeek()`
+  是否启用 fastseek。
+- `getRendererType()`
+  渲染类型。
+- `getLatencyMode()`
+  延迟模式。
+- `getClockPolicy()`
+  主时钟策略。
+- `getAudioInitBufferMs()`
+  音频初始化缓冲。
+- `isEnableDisconnectRecovery()`
+  是否开启断流恢复。
+- `getDisconnectRecoveryMaxAttempts()`
+  最大恢复次数。
+- `getDisconnectRecoveryIntervalMs()`
+  恢复重试间隔。
+- `getDisconnectRecoveryNoPacketTimeoutMs()`
+  无包判定阈值。
+- `getDisconnectRecoveryConnectTimeoutMs()`
+  单次恢复连接超时。
+
+### 11.4 `StreamStateCode`
+
+说明：native 流状态码的 Java 枚举包装。
+
+常见状态包括：
+
+- `IDLE`
+- `READY`
+- `CONNECTING`
+- `CONNECTED`
+- `PLAYING`
+- `RECOVERING`
+- `STOPPING`
+- `ERROR`
+- `DISCONNECTED`
+- `SURFACE_PENDING`
+
+### 11.5 `StreamErrorCode`
+
+说明：native 错误码的 Java 枚举包装。
+
+常见错误包括：
+
+- `INVALID_STATE`
+- `NETWORK_TIMEOUT`
+- `NETWORK_ERROR`
+- `RENDER_ERROR`
+- `CONNECTION_FAILED`
+- `RECONNECTION_FAILED`
+- `STREAM_INFO_FAILED`
+- `DECODE_FAILED`
+- `CLEANUP_FAILED`
+- `UNKNOWN_ERROR`
+
+### 11.6 `FrameCaptureRequest`
+
+说明：截图请求参数。
+
+常用字段：
+
+- `getTargetWidth()`
+  目标宽度。
+- `getTargetHeight()`
+  目标高度。
+- `getQuality()`
+  编码质量。
+- `getTimeoutMs()`
+  超时时间。
+- `getOutputPath()`
+  输出路径。
+- `isReturnBitmap()`
+  是否返回 Bitmap。
+- `isReturnBytes()`
+  是否返回图片字节数组。
+- `getImageFormat()`
+  图片格式。
+
+### 11.7 `FrameCaptureResult`
+
+说明：截图结果对象。
+
+常用字段：
+
+- `getStreamId()`
+  所属流 ID。
+- `getWidth() / getHeight()`
+  截图尺寸。
+- `getTimestampMs()`
+  截图时间。
+- `getFramePtsNs()`
+  帧时间戳。
+- `getOutputPath()`
+  输出路径。
+- `getImageBytes()`
+  图片字节数组。
+- `getBitmap()`
+  返回位图。
+- `getCaptureBackend()`
+  截图后端。
+- `getCaptureMode()`
+  截图模式。
+
+### 11.8 `YUVFrameInfo`
+
+说明：YUV 回调中的单帧信息，`ByteBuffer` 只在回调期间有效。
+
+常用字段：
+
+- `streamId`
+  所属流 ID。
+- `width / height`
+  分辨率。
+- `yStride / uvStride`
+  平面步长。
+- `pts`
+  时间戳。
+- `frameIndex`
+  帧序号。
+- `format`
+  当前像素格式。
+- `yBuffer / uBuffer / vBuffer`
+  原始 YUV 数据。
+
+常用方法：
+
+- `copyYData() / copyUData() / copyVData()`
+  复制当前帧数据。
+- `getYSize() / getUSize() / getVSize()`
+  获取平面大小。
+- `isPlanar() / isSemiPlanar()`
+  判断像素格式。
+- `convertTo(targetFormat)`
+  转换为独立副本格式。
+
+### 11.9 `YUVConvertedFrame`
+
+说明：通过 `YUVFrameInfo.convertTo(...)` 或 `YUVConverter` 得到的独立副本，可安全在回调外持有。
+
+常用字段：
+
+- `width / height`
+  分辨率。
+- `yStride / uvStride`
+  紧凑布局步长。
+- `format`
+  输出像素格式。
+- `yData / uData / vData`
+  独立复制后的平面数据。
+
+常用方法：
+
+- `isPlanar() / isSemiPlanar()`
+- `getYSize() / getUSize() / getVSize()`
+- `toPackedData()`
+
+### 11.10 `YUVProcessResult`
+
+说明：YUV 处理器返回结果，用来决定后续渲染行为。
+
+核心字段：
+
+- `resultType`
+  结果类型。
+- `processedYUV`
+  处理后的 YUV 数据。
+- `metadata`
+  附加元数据。
+
+常用工厂方法：
+
+- `passthrough()`
+- `passthroughWithMetadata(metadata)`
+- `skipRender()`
+- `renderProcessed(y, u, v)`
+- `renderProcessedWithMetadata(y, u, v, metadata)`
+
+### 11.11 `YUVPixelFormat`
+
+说明：YUV 像素格式枚举。
+
+常见值：
+
+- `YUV420P`
+- `NV12`
+- `NV21`
+- `UNKNOWN`
+
+### 11.12 `YUVProcessMode`
+
+说明：YUV 处理模式枚举。
+
+常见值：
+
+- `OBSERVE_ONLY`
+- `PROCESS_AND_RENDER`
+- `CUSTOM_RENDER_ONLY`
+
+### 11.13 `YuvPerformanceStats`
+
+说明：YUV 处理性能统计对象。
+
+字段：
+
+- `totalFramesProcessed`
+- `totalJniCalls`
+- `avgProcessingTimeMs`
+- `maxProcessingTimeMs`
+- `asyncTasksSubmitted`
+- `asyncTasksCompleted`
+- `cacheHits`
+- `cacheMisses`
+
+### 11.14 `YuvMemoryStats`
+
+说明：YUV 处理内存统计对象。
+
+字段：
+
+- `bufferPoolSize`
+- `directBufferCount`
+- `javaObjectCount`
+- `totalMemory`
 
 ---
 
-## 支持协议
+## 结论
 
-RTSP、RTMP、HTTP、HLS、HTTP-FLV、RTP、UDP、TCP
+如果你只需要普通播放接入，记住这一条就够了：
 
-## 支持格式
+```java
+StreamPlayer player = StreamPlayer.play(this, surfaceView, url);
+```
 
-- **视频**：H.264、H.265/HEVC（硬件/软件解码）、MPEG-4（软件解码）
-- **分辨率**：4K、2K、1080p、720p 及以下
-- **音频**：AAC、MP3、PCM
+只有在以下场景再往下用扩展能力：
 
----
+- 需要调参时，使用 `StreamConfig.Builder`
+- 需要监听事件时，使用 `setOnError / setOnStateChanged / setOnPlaybackStarted / setOnPlaybackStopped`
+- 需要截图、录制、YUV、变换时，再调用对应扩展方法
 
-## 环境要求
-
-- Android 7.0+ (API 24)
+普通播放接入优先围绕 `StreamPlayer` 组织代码。
