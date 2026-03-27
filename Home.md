@@ -161,6 +161,31 @@ player.release();
 - 可重复调用
 - `release()` 会解绑播放器对 `SurfaceView` 的监听，并异步销毁底层流资源
 
+### 3.6 设置音量
+
+```java
+player.setVolume(0.5f);
+```
+
+说明：
+
+- 音量范围为 `0.0f ~ 1.0f`
+- `0.0f` 表示静音，`1.0f` 表示原始音量
+- 超出范围会抛出 `IllegalArgumentException`
+- 音量设置会绑定在当前 `StreamPlayer` 实例上
+- 切流、断流恢复、音频组件重建后，会继续沿用最近一次设置的音量
+
+### 3.7 获取当前音量
+
+```java
+float volume = player.getVolume();
+```
+
+说明：
+
+- 返回当前 `StreamPlayer` 实例维护的音量值
+- 默认值为 `1.0f`
+
 ---
 
 ## 四、事件回调
@@ -245,7 +270,7 @@ StreamPlayer.play(surfaceView, url);
 StreamConfig config = new StreamConfig.Builder(url)
         .useSoftwareDecode(false)
         .audioEnabled(true)
-        .transportProtocol(StreamConfig.TransportProtocol.AUTO)
+        .rtspTransport(StreamConfig.TransportProtocol.AUTO)
         .bufferSize(4096)
         .timeout(10000)
         .enableFastSeek(true)
@@ -253,11 +278,11 @@ StreamConfig config = new StreamConfig.Builder(url)
         .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY)
         .clockPolicy(StreamConfig.ClockPolicy.AUTO)
         .audioInitBufferMs(200)
-        .enableDisconnectRecovery(true)
-        .disconnectRecoveryMaxAttempts(3)
-        .disconnectRecoveryIntervalMs(300)
-        .disconnectRecoveryNoPacketTimeoutMs(1500)
-        .disconnectRecoveryConnectTimeoutMs(3000)
+        .recoveryEnabled(true)
+        .recoveryMaxAttempts(3)
+        .recoveryIntervalMs(300)
+        .recoveryNoPacketTimeoutMs(1500)
+        .recoveryConnectTimeoutMs(3000)
         .build();
 ```
 
@@ -267,8 +292,12 @@ StreamConfig config = new StreamConfig.Builder(url)
   是否使用软件解码。YUV 数据处理、画面变换等能力通常要求软件解码。
 - `audioEnabled(boolean)`
   是否启用音频。
-- `transportProtocol(TransportProtocol)`
+- `rtspTransport(TransportProtocol)`
   RTSP 传输协议，可选 `AUTO / TCP / UDP / MULTICAST`。
+- `rtspKeepAliveEnabled(boolean)`
+  是否启用 RTSP Keep-Alive。
+- `rtspKeepAliveInterval(int)`
+  RTSP Keep-Alive 间隔，单位秒。
 - `bufferSize(int)`
   网络缓冲区大小。
 - `timeout(int)`
@@ -286,24 +315,24 @@ StreamConfig config = new StreamConfig.Builder(url)
 
 ### 5.3 断流恢复相关参数
 
-- `enableDisconnectRecovery(boolean)`
+- `recoveryEnabled(boolean)`
   是否启用 native 自动断流恢复。通常建议保持开启。
-- `disconnectRecoveryMaxAttempts(int)`
+- `recoveryMaxAttempts(int)`
   最大恢复尝试次数。
-- `disconnectRecoveryIntervalMs(int)`
+- `recoveryIntervalMs(int)`
   两次恢复之间的等待时间。
-- `disconnectRecoveryNoPacketTimeoutMs(int)`
+- `recoveryNoPacketTimeoutMs(int)`
   连续无包多久判定为坏流。
-- `disconnectRecoveryConnectTimeoutMs(int)`
+- `recoveryConnectTimeoutMs(int)`
   单次恢复连接等待上限。
 
 推荐默认值：
 
-- `enableDisconnectRecovery=true`
-- `disconnectRecoveryMaxAttempts=3`
-- `disconnectRecoveryIntervalMs=300`
-- `disconnectRecoveryNoPacketTimeoutMs=1500`
-- `disconnectRecoveryConnectTimeoutMs=3000`
+- `recoveryEnabled=true`
+- `recoveryMaxAttempts=3`
+- `recoveryIntervalMs=300`
+- `recoveryNoPacketTimeoutMs=1500`
+- `recoveryConnectTimeoutMs=3000`
 
 ---
 
@@ -447,7 +476,7 @@ player.setOnRecordingStopped(() -> {
 
 ## 八、YUV 数据处理
 
-> 注意：YUV 数据处理功能仅在软件解码模式下可用。  
+> 注意：YUV 数据处理功能仅在软件解码模式下可用。
 > 建议创建播放器时使用 `useSoftwareDecode(true)`。
 
 ### 8.1 注册处理器
@@ -608,7 +637,7 @@ player.resetYuvPerformanceStats();
 
 ## 九、画面变换
 
-> 注意：画面变换功能通常要求软件解码模式。  
+> 注意：画面变换功能通常要求软件解码模式。
 > 即在创建播放器时使用 `useSoftwareDecode(true)`。
 
 `VideoTransformManager` 仍然是独立扩展模块，但调用方式建议基于 `player.getStreamId()`。
@@ -680,6 +709,7 @@ PlayerStateSnapshot state = player.getState();
 - `getLastErrorMessage()`
 - `getCurrentUrl()`
 - `getLastVideoInfo()`
+- `getVolume()`
 
 ### 10.2 常用快捷查询
 
@@ -751,6 +781,8 @@ String codec = videoInfo.codec;
   当前播放源 URL。
 - `getLastVideoInfo()`
   最近一次拿到的视频信息。
+- `getVolume()`
+  当前播放器实例维护的音量值，范围 `0.0f ~ 1.0f`。
 
 ### 11.3 `StreamConfig`
 
@@ -764,8 +796,12 @@ String codec = videoInfo.codec;
   是否软件解码。
 - `isAudioEnabled()`
   是否启用音频。
-- `getTransportProtocol()`
-  传输协议。
+- `getRtspOptions().getTransportProtocol()`
+  RTSP 传输协议。
+- `getRtspOptions().isEnableKeepAlive()`
+  RTSP Keep-Alive 是否开启。
+- `getRtspOptions().getKeepAliveInterval()`
+  RTSP Keep-Alive 间隔秒数。
 - `getBufferSize()`
   缓冲区大小。
 - `getTimeoutMs()`
@@ -780,15 +816,15 @@ String codec = videoInfo.codec;
   主时钟策略。
 - `getAudioInitBufferMs()`
   音频初始化缓冲。
-- `isEnableDisconnectRecovery()`
+- `getRecoveryOptions().isEnabled()`
   是否开启断流恢复。
-- `getDisconnectRecoveryMaxAttempts()`
+- `getRecoveryOptions().getMaxAttempts()`
   最大恢复次数。
-- `getDisconnectRecoveryIntervalMs()`
+- `getRecoveryOptions().getIntervalMs()`
   恢复重试间隔。
-- `getDisconnectRecoveryNoPacketTimeoutMs()`
+- `getRecoveryOptions().getNoPacketTimeoutMs()`
   无包判定阈值。
-- `getDisconnectRecoveryConnectTimeoutMs()`
+- `getRecoveryOptions().getConnectTimeoutMs()`
   单次恢复连接超时。
 
 ### 11.4 `StreamStateCode`
