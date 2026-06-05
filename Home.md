@@ -289,7 +289,7 @@ StreamConfig config = new StreamConfig.Builder(url)
 ### 5.2 常用配置项说明
 
 - `useSoftwareDecode(boolean)`
-  是否使用软件解码。YUV 数据处理、画面变换等能力通常要求软件解码。
+  是否使用软件解码。YUV 数据回调、`PROCESS_AND_RENDER`、`CUSTOM_RENDER_ONLY`、画面变换等能力要求软件解码。
 - `audioEnabled(boolean)`
   是否启用音频。
 - `rtspTransport(TransportProtocol)`
@@ -478,6 +478,10 @@ player.setOnRecordingStopped(() -> {
 
 > 注意：YUV 数据处理功能仅在软件解码模式下可用。
 > 建议创建播放器时使用 `useSoftwareDecode(true)`。
+>
+> 补充说明：
+> - 硬件解码 `MediaCodec` 管线不会触发 YUV 回调
+> - 在硬解模式下注册处理器、关闭内置渲染或返回 `RENDER_PROCESSED` 都不会改变最终渲染行为，播放器会继续默认硬件渲染并打印一次告警
 
 ### 8.1 注册处理器
 
@@ -532,6 +536,27 @@ return YUVProcessResult.passthrough();
 return YUVProcessResult.renderProcessed(processedY, processedU, processedV);
 ```
 
+如果输出带 stride/padding，或处理后尺寸、像素格式发生变化，使用显式描述符重载：
+
+```java
+return YUVProcessResult.renderProcessed(
+        frame.width,
+        frame.height,
+        frame.yStride,
+        frame.uvStride,
+        frame.format,
+        processedY,
+        processedU,
+        processedV
+);
+```
+
+要求：
+
+- 输出 `ByteBuffer` 必须是 `DirectByteBuffer`
+- 当前可渲染输出格式为 `YUV420P / NV12 / NV21`
+- 该模式当前仅 software pipeline 真正消费，硬解模式不会生效
+
 #### `CUSTOM_RENDER_ONLY`
 
 适合完全自定义渲染，跳过内置渲染：
@@ -546,6 +571,8 @@ return YUVProcessResult.skipRender();
 
 ```java
 IAsyncYUVProcessor asyncProcessor = new IAsyncYUVProcessor() {
+    private final AtomicLong asyncSubmitted = new AtomicLong();
+
     @Override
     public int getPriority() {
         return 20;
@@ -558,11 +585,13 @@ IAsyncYUVProcessor asyncProcessor = new IAsyncYUVProcessor() {
 
     @Override
     public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
+        // 仅为满足接口实现保留；默认异步链路不会执行这里
         return YUVProcessResult.passthrough();
     }
 
     @Override
     public CompletableFuture<YUVProcessResult> processFrameAsync(YUVFrameInfo frame) {
+        asyncSubmitted.incrementAndGet();
         return CompletableFuture.supplyAsync(() -> {
             return YUVProcessResult.passthroughWithMetadata("done");
         });
@@ -579,9 +608,13 @@ player.registerYuvProcessor(asyncProcessor);
 
 说明：
 
-- `onProcessFrame()` 仍然会先被调用，应快速返回
+- 异步处理器默认只走 `processFrameAsync()` 链路，不再额外触发 `onProcessFrame()`
+- 由于接口继承关系，仍需实现 `onProcessFrame()`，但默认异步链路不会调用它
+- 如需统计异步提交次数，应在 `processFrameAsync()` 内计数，而不是依赖 `onProcessFrame()`
 - `processFrameAsync()` 在独立线程执行
-- 异步任务超时后会被取消
+- 传入的 `frame` 为异步专用 owned snapshot，可安全跨线程持有
+- 可通过 `getSnapshotCopyMode()` 控制复制粒度，如仅复制亮度平面
+- 异步任务超时后会被标记为失败并从 Native 跟踪队列移除
 
 ### 8.6 内置渲染控制
 
@@ -590,6 +623,11 @@ player.setBuiltinRenderEnabled(false);
 boolean enabled = player.isBuiltinRenderEnabled();
 int count = player.getYuvProcessorCount();
 ```
+
+说明：
+
+- `setBuiltinRenderEnabled(false)` 主要用于软件解码下的 `CUSTOM_RENDER_ONLY`
+- 硬解模式下该设置不会关闭 MediaCodec 默认渲染
 
 ### 8.7 `YUVFrameInfo` 常用字段
 
@@ -623,14 +661,18 @@ player.resetYuvPerformanceStats();
 - `maxProcessingTimeMs`
 - `asyncTasksSubmitted`
 - `asyncTasksCompleted`
-- `cacheHits`
-- `cacheMisses`
+- `asyncTasksFailed`
+- `asyncTasksDropped`
+- `asyncQueueDepth`
+- `asyncSnapshotsCreated`
+- `snapshotBytesCopied`
+- `renderProcessedFrames`
+- `jniTransientWrappersCreated`
+- `jniOwnedWrappersCreated`
 
 `YuvMemoryStats` 字段：
 
 - `bufferPoolSize`
-- `directBufferCount`
-- `javaObjectCount`
 - `totalMemory`
 
 ---
@@ -966,12 +1008,23 @@ String codec = videoInfo.codec;
 
 说明：YUV 处理器返回结果，用来决定后续渲染行为。
 
+补充：
+
+- `RENDER_PROCESSED` 当前只在软件解码链路真正影响渲染
+- 显式描述符可声明处理后输出的尺寸、stride 与像素格式
+
 核心字段：
 
 - `resultType`
   结果类型。
 - `processedYUV`
   处理后的 YUV 数据。
+- `processedWidth / processedHeight`
+  处理后输出尺寸，`<=0` 时沿用输入。
+- `processedYStride / processedUVStride`
+  处理后 plane stride，`<=0` 时按紧凑布局解析。
+- `processedFormatValue`
+  处理后像素格式值，`<0` 时沿用输入格式。
 - `metadata`
   附加元数据。
 
@@ -982,6 +1035,8 @@ String codec = videoInfo.codec;
 - `skipRender()`
 - `renderProcessed(y, u, v)`
 - `renderProcessedWithMetadata(y, u, v, metadata)`
+- `renderProcessed(width, height, yStride, uvStride, format, y, u, v)`
+- `renderProcessedWithMetadata(width, height, yStride, uvStride, format, y, u, v, metadata)`
 
 ### 11.11 `YUVPixelFormat`
 
@@ -1004,6 +1059,11 @@ String codec = videoInfo.codec;
 - `PROCESS_AND_RENDER`
 - `CUSTOM_RENDER_ONLY`
 
+补充：
+
+- `PROCESS_AND_RENDER` 与 `CUSTOM_RENDER_ONLY` 当前仅 software pipeline 生效
+- 硬解模式下不会触发对应的渲染控制
+
 ### 11.13 `YuvPerformanceStats`
 
 说明：YUV 处理性能统计对象。
@@ -1016,8 +1076,14 @@ String codec = videoInfo.codec;
 - `maxProcessingTimeMs`
 - `asyncTasksSubmitted`
 - `asyncTasksCompleted`
-- `cacheHits`
-- `cacheMisses`
+- `asyncTasksFailed`
+- `asyncTasksDropped`
+- `asyncQueueDepth`
+- `asyncSnapshotsCreated`
+- `snapshotBytesCopied`
+- `renderProcessedFrames`
+- `jniTransientWrappersCreated`
+- `jniOwnedWrappersCreated`
 
 ### 11.14 `YuvMemoryStats`
 
@@ -1026,8 +1092,6 @@ String codec = videoInfo.codec;
 字段：
 
 - `bufferPoolSize`
-- `directBufferCount`
-- `javaObjectCount`
 - `totalMemory`
 
 ---
