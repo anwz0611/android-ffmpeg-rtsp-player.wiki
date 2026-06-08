@@ -115,6 +115,12 @@ StreamPlayer player = StreamPlayer.playWithConfig(surfaceView, config);
 StreamPlayer player = StreamPlayer.playWithConfig(owner, surfaceView, config);
 ```
 
+如果当前场景不需要立即显示画面，也可以只传配置：
+
+```java
+StreamPlayer player = StreamPlayer.playWithConfig(owner, config);
+```
+
 ### 3.2 开始播放
 
 ```java
@@ -185,6 +191,30 @@ float volume = player.getVolume();
 
 - 返回当前 `StreamPlayer` 实例维护的音量值
 - 默认值为 `1.0f`
+
+### 3.8 动态挂载预览 Surface
+
+```java
+player.attachSurface(surfaceView);
+```
+
+说明：
+
+- 适合先 headless 分析、后续再上屏预览的场景
+- `renderlessMode(true)` / `analysisOnly(true)` 下不要求先有 `Surface`
+- 挂载后复用当前流，不需要重新拉流
+
+### 3.9 动态移除预览 Surface
+
+```java
+player.detachSurface();
+```
+
+说明：
+
+- 适合从“分析 + 预览”回到“纯分析”模式
+- 仅移除预览，不会自动停止流
+- 与 `setBuiltinRenderEnabled(false)` 不同，这是 surface 绑定层面的切换
 
 ---
 
@@ -275,6 +305,8 @@ StreamConfig config = new StreamConfig.Builder(url)
         .timeout(10000)
         .enableFastSeek(true)
         .rendererType(StreamConfig.RendererType.AUTO)
+        .renderlessMode(false)
+        .analysisOnly(false)
         .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY)
         .clockPolicy(StreamConfig.ClockPolicy.AUTO)
         .audioInitBufferMs(200)
@@ -305,7 +337,11 @@ StreamConfig config = new StreamConfig.Builder(url)
 - `enableFastSeek(boolean)`
   低延迟模式下是否启用更激进的 fastseek 策略。
 - `rendererType(RendererType)`
-  渲染类型，可选 `AUTO / SOFTWARE / OPENGL`。
+  渲染类型，可选 `AUTO / SOFTWARE / OPENGL / NONE`。其中 `NONE` 表示不要求创建时绑定渲染器，适合 headless 分析场景。
+- `renderlessMode(boolean)`
+  正式启用“无渲染可启动”模式。该模式下播放器可以在没有 `SurfaceView` 的情况下完成建流、解码、YUV 输出，后续仍可通过 `attachSurface(...)` 动态挂载预览。
+- `analysisOnly(boolean)`
+  面向 AI / 统计场景的纯分析模式。会隐式启用 `renderlessMode(true)`，用于表达“不以上屏为前提”的播放语义。
 - `latencyMode(LatencyMode)`
   延迟模式，可选 `BALANCED / ULTRA_LOW_LATENCY`。
 - `clockPolicy(ClockPolicy)`
@@ -313,7 +349,43 @@ StreamConfig config = new StreamConfig.Builder(url)
 - `audioInitBufferMs(int)`
   音频初始化缓冲时长，单位毫秒。
 
-### 5.3 断流恢复相关参数
+补充说明：
+
+- `analysisOnly(true)` 和 `rendererType(RendererType.NONE)` 是正式模式语义，优先用于表达“这一路流主要用于分析”
+- `setBuiltinRenderEnabled(false)` 是运行时渲染开关，不等同于 headless 模式本身
+- 当前 renderless / analysis-only 路径会进入软件解码链路，以保证 YUV 分析能力可用
+
+### 5.3 Headless 分析示例
+
+```java
+StreamConfig config = new StreamConfig.Builder(url)
+        .analysisOnly(true)
+        .rendererType(StreamConfig.RendererType.NONE)
+        .audioEnabled(false)
+        .build();
+
+StreamPlayer player = StreamPlayer.playWithConfig(this, config);
+
+player.setOnPlaybackStarted(videoInfo -> {
+    player.registerYuvProcessor(new IYUVFrameProcessor() {
+        @Override
+        public YUVProcessMode getProcessMode() {
+            return YUVProcessMode.OBSERVE_ONLY;
+        }
+
+        @Override
+        public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
+            Log.i(TAG, "分析帧: " + frame.width + "x" + frame.height);
+            return YUVProcessResult.passthrough();
+        }
+    });
+});
+
+player.attachSurface(surfaceView);   // 需要预览时再挂载
+player.detachSurface();              // 回到纯分析模式
+```
+
+### 5.4 断流恢复相关参数
 
 - `recoveryEnabled(boolean)`
   是否启用 native 自动断流恢复。通常建议保持开启。
@@ -482,6 +554,7 @@ player.setOnRecordingStopped(() -> {
 > 补充说明：
 > - 硬件解码 `MediaCodec` 管线不会触发 YUV 回调
 > - 在硬解模式下注册处理器、关闭内置渲染或返回 `RENDER_PROCESSED` 都不会改变最终渲染行为，播放器会继续默认硬件渲染并打印一次告警
+> - `analysisOnly(true)` / `renderlessMode(true)` 会进入当前可用的 YUV 分析链路
 
 ### 8.1 注册处理器
 
