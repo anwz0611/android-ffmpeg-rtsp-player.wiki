@@ -79,7 +79,7 @@ StreamPlayer player = StreamPlayer.play(this, surfaceView, "rtsp://your-server/s
 ```java
 StreamConfig config = new StreamConfig.Builder("rtsp://your-server/stream")
         .audioEnabled(true)
-        .useSoftwareDecode(true)
+        .decodeMode(StreamConfig.DecodeMode.SOFTWARE)
         .build();
 
 StreamPlayer player = StreamPlayer.playWithConfig(this, surfaceView, config);
@@ -298,18 +298,18 @@ StreamPlayer.play(surfaceView, url);
 
 ```java
 StreamConfig config = new StreamConfig.Builder(url)
-        .useSoftwareDecode(false)
+        .decodeMode(StreamConfig.DecodeMode.HARDWARE)
         .audioEnabled(true)
         .rtspTransport(StreamConfig.TransportProtocol.AUTO)
         .bufferSize(4096)
         .timeout(10000)
         .enableFastSeek(true)
-        .rendererType(StreamConfig.RendererType.AUTO)
+        .hardwareRenderMode(StreamConfig.HardwareRenderMode.SURFACE_DIRECT)
         .renderlessMode(false)
         .analysisOnly(false)
         .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY)
         .clockPolicy(StreamConfig.ClockPolicy.AUTO)
-        .audioInitBufferMs(200)
+        .audioInitBufferMs(40)
         .recoveryEnabled(true)
         .recoveryMaxAttempts(3)
         .recoveryIntervalMs(300)
@@ -320,8 +320,17 @@ StreamConfig config = new StreamConfig.Builder(url)
 
 ### 5.2 常用配置项说明
 
-- `useSoftwareDecode(boolean)`
-  是否使用软件解码。YUV 数据回调、`PROCESS_AND_RENDER`、`CUSTOM_RENDER_ONLY`、画面变换等能力要求软件解码。
+- `decodeMode(DecodeMode)`
+  解码模式，支持 `HARDWARE / SOFTWARE`。默认 `HARDWARE`。
+- `hardwareRenderMode(HardwareRenderMode)`
+  硬解渲染模式，仅在 `decodeMode(HARDWARE)` 下可设置。支持：
+  - `SURFACE_DIRECT`：默认模式，MediaCodec 直接渲染到 Surface，预览开销最低
+  - `OPENGL_TEXTURE`：硬解 + OpenGL 纹理渲染，适合低延迟预览、截图、录制，以及 YUV 观察回调；如需不传 `SurfaceView` 先启动，再后续上屏，需同时开启 `renderlessMode(true)`
+  - `CPU_FRAME_OPENGL`：硬解输出 CPU 帧后再走 OpenGL 上传，属于特定调试/兼容模式，性能不如前两者
+- `softwareRenderMode(SoftwareRenderMode)`
+  软解渲染模式，仅在 `decodeMode(SOFTWARE)` 下可设置。支持：
+  - `OPENGL`：默认模式，软解后走 OpenGL 渲染
+  - `SURFACE`：软解后走软件渲染输出
 - `audioEnabled(boolean)`
   是否启用音频。
 - `rtspTransport(TransportProtocol)`
@@ -336,8 +345,6 @@ StreamConfig config = new StreamConfig.Builder(url)
   超时时间，单位毫秒。
 - `enableFastSeek(boolean)`
   低延迟模式下是否启用更激进的 fastseek 策略。
-- `rendererType(RendererType)`
-  渲染类型，可选 `AUTO / SOFTWARE / OPENGL / NONE`。其中 `NONE` 表示不要求创建时绑定渲染器，适合 headless 分析场景。
 - `renderlessMode(boolean)`
   正式启用“无渲染可启动”模式。该模式下播放器可以在没有 `SurfaceView` 的情况下完成建流、解码、YUV 输出，后续仍可通过 `attachSurface(...)` 动态挂载预览。
 - `analysisOnly(boolean)`
@@ -351,16 +358,28 @@ StreamConfig config = new StreamConfig.Builder(url)
 
 补充说明：
 
-- `analysisOnly(true)` 和 `rendererType(RendererType.NONE)` 是正式模式语义，优先用于表达“这一路流主要用于分析”
+- `decodeMode(HARDWARE)` 下只能设置 `hardwareRenderMode(...)`，不能再设置 `softwareRenderMode(...)`
+- `decodeMode(SOFTWARE)` 下只能设置 `softwareRenderMode(...)`，不能再设置 `hardwareRenderMode(...)`
+- 默认配置等价于：硬解 + `SURFACE_DIRECT`
+- 如果使用 `hardwareRenderMode(OPENGL_TEXTURE)` 且希望“先不传 `SurfaceView` 启动，后续再 `attachSurface(...)` 上屏”，必须同时设置 `renderlessMode(true)`
+- 如果你的目标是“硬解 + OpenGL + 低延迟显示”，推荐：
+
+```java
+new StreamConfig.Builder(url)
+        .decodeMode(StreamConfig.DecodeMode.HARDWARE)
+        .hardwareRenderMode(StreamConfig.HardwareRenderMode.OPENGL_TEXTURE)
+        .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY)
+        .build();
+```
+
 - `setBuiltinRenderEnabled(false)` 是运行时渲染开关，不等同于 headless 模式本身
-- 当前 renderless / analysis-only 路径会进入软件解码链路，以保证 YUV 分析能力可用
+- `analysisOnly(true)` 会隐式启用 `renderlessMode(true)`，并要求 `audioEnabled(false)`
 
 ### 5.3 Headless 分析示例
 
 ```java
 StreamConfig config = new StreamConfig.Builder(url)
         .analysisOnly(true)
-        .rendererType(StreamConfig.RendererType.NONE)
         .audioEnabled(false)
         .build();
 
@@ -548,13 +567,16 @@ player.setOnRecordingStopped(() -> {
 
 ## 八、YUV 数据处理
 
-> 注意：YUV 数据处理功能仅在软件解码模式下可用。
-> 建议创建播放器时使用 `useSoftwareDecode(true)`。
+> 当前 YUV 暴露能力分两类：
+> 1. 软件解码链路：完整支持 `OBSERVE_ONLY / PROCESS_AND_RENDER / CUSTOM_RENDER_ONLY / IAsyncYUVProcessor`
+> 2. 硬解 + OpenGL 纹理链路：正式支持 `OBSERVE_ONLY` 同步观察回调
 >
 > 补充说明：
-> - 硬件解码 `MediaCodec` 管线不会触发 YUV 回调
-> - 在硬解模式下注册处理器、关闭内置渲染或返回 `RENDER_PROCESSED` 都不会改变最终渲染行为，播放器会继续默认硬件渲染并打印一次告警
-> - `analysisOnly(true)` / `renderlessMode(true)` 会进入当前可用的 YUV 分析链路
+> - `decodeMode(HARDWARE) + hardwareRenderMode(OPENGL_TEXTURE)` 时，YUV 回调来自 OpenGL 离屏回读并统一导出为 `YUV420P`
+> - 这条硬解 OpenGL YUV 回调链路会引入额外 GPU -> CPU 回读与像素格式转换开销
+> - `PROCESS_AND_RENDER` / `CUSTOM_RENDER_ONLY` 当前仍主要由软件解码链路消费
+> - `IAsyncYUVProcessor` 当前仅在软件解码链路触发
+> - 纯硬解 Surface 直出模式不提供可用的 YUV 处理回调
 
 ### 8.1 注册处理器
 
@@ -601,6 +623,12 @@ player.clearYuvProcessors();
 return YUVProcessResult.passthrough();
 ```
 
+支持范围：
+
+- 软件解码链路：支持
+- 硬解 + `OPENGL_TEXTURE`：支持
+- 硬解 + `SURFACE_DIRECT`：不建议依赖
+
 #### `PROCESS_AND_RENDER`
 
 适合滤镜、美颜、水印等处理后再渲染的场景：
@@ -628,7 +656,7 @@ return YUVProcessResult.renderProcessed(
 
 - 输出 `ByteBuffer` 必须是 `DirectByteBuffer`
 - 当前可渲染输出格式为 `YUV420P / NV12 / NV21`
-- 该模式当前仅 software pipeline 真正消费，硬解模式不会生效
+- 该模式当前仅软件解码链路真正消费，硬解链路不会应用处理后的输出
 
 #### `CUSTOM_RENDER_ONLY`
 
@@ -637,6 +665,11 @@ return YUVProcessResult.renderProcessed(
 ```java
 return YUVProcessResult.skipRender();
 ```
+
+支持范围：
+
+- 软件解码链路：支持
+- 硬解链路：不会关闭默认硬件渲染
 
 ### 8.5 异步处理器
 
@@ -688,6 +721,7 @@ player.registerYuvProcessor(asyncProcessor);
 - 传入的 `frame` 为异步专用 owned snapshot，可安全跨线程持有
 - 可通过 `getSnapshotCopyMode()` 控制复制粒度，如仅复制亮度平面
 - 异步任务超时后会被标记为失败并从 Native 跟踪队列移除
+- 当前仅软件解码链路触发，不适用于硬解 OpenGL 的 YUV 观察回调
 
 ### 8.6 内置渲染控制
 
@@ -717,6 +751,7 @@ int count = player.getYuvProcessorCount();
 - `yBuffer/uBuffer/vBuffer` 是 `DirectByteBuffer`
 - 这些 buffer 仅在回调期间有效
 - 如果需要长期持有，请复制数据或调用转换方法
+- 在线路 `HARDWARE + OPENGL_TEXTURE` 下，同步观察回调收到的格式默认统一为 `YUV420P`
 
 ### 8.8 YUV 统计
 
@@ -753,7 +788,7 @@ player.resetYuvPerformanceStats();
 ## 九、画面变换
 
 > 注意：画面变换功能通常要求软件解码模式。
-> 即在创建播放器时使用 `useSoftwareDecode(true)`。
+> 即在创建播放器时使用 `decodeMode(StreamConfig.DecodeMode.SOFTWARE)`。
 
 `VideoTransformManager` 仍然是独立扩展模块，但调用方式建议基于 `player.getStreamId()`。
 
@@ -907,8 +942,12 @@ String codec = videoInfo.codec;
 
 - `getUrl()`
   播放地址。
-- `isUseSoftwareDecode()`
-  是否软件解码。
+- `getDecodeMode()`
+  解码模式。
+- `getHardwareRenderMode()`
+  硬解渲染模式。
+- `getSoftwareRenderMode()`
+  软解渲染模式。
 - `isAudioEnabled()`
   是否启用音频。
 - `getRtspOptions().getTransportProtocol()`
@@ -923,8 +962,10 @@ String codec = videoInfo.codec;
   超时时间。
 - `isEnableFastSeek()`
   是否启用 fastseek。
-- `getRendererType()`
-  渲染类型。
+- `isRenderlessMode()`
+  是否启用无渲染模式。
+- `isAnalysisOnly()`
+  是否启用纯分析模式。
 - `getLatencyMode()`
   延迟模式。
 - `getClockPolicy()`
