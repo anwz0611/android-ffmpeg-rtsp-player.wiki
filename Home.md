@@ -1,4 +1,4 @@
-# Android API 参考文档
+# Android API 参考文档 更新时间2026-07-01
 
 本文档介绍 FFmpegStreamPlayer Android 调用层的所有 API 使用方法。
 
@@ -26,6 +26,7 @@
 
 - 最短接入：`StreamPlayer.play(surfaceView, url)`
 - 需要页面销毁时自动释放：`StreamPlayer.play(owner, surfaceView, url)`
+- 需要先创建、稍后手动开始：`StreamPlayer.prepare(...)`
 - 需要调参：`StreamPlayer.playWithConfig(...)`
 
 ### 1.1 生命周期
@@ -85,6 +86,24 @@ StreamConfig config = new StreamConfig.Builder("rtsp://your-server/stream")
 StreamPlayer player = StreamPlayer.playWithConfig(this, surfaceView, config);
 ```
 
+### 2.6 先创建，稍后再开始播放
+
+适合多宫格、批量预创建、先绑定回调再统一开始的场景：
+
+```java
+StreamConfig config = new StreamConfig.Builder("rtsp://your-server/stream")
+        .audioEnabled(true)
+        .build();
+
+StreamPlayer player = StreamPlayer.prepare(this, surfaceView, config)
+        .setOnPlaybackStarted(videoInfo ->
+                Log.i(TAG, "播放成功: " + videoInfo))
+        .setOnError((errorCode, errorMessage) ->
+                Log.e(TAG, "播放失败: " + errorCode + ", " + errorMessage));
+
+player.play();
+```
+
 ---
 
 ## 三、StreamPlayer 核心 API
@@ -121,7 +140,31 @@ StreamPlayer player = StreamPlayer.playWithConfig(owner, surfaceView, config);
 StreamPlayer player = StreamPlayer.playWithConfig(owner, config);
 ```
 
-### 3.2 开始播放
+### 3.2 仅创建，不立即开始播放
+
+```java
+StreamPlayer player = StreamPlayer.prepare(surfaceView, config);
+```
+
+或：
+
+```java
+StreamPlayer player = StreamPlayer.prepare(owner, surfaceView, config);
+```
+
+如果当前是 headless / analysis-only 场景，也可以只传配置：
+
+```java
+StreamPlayer player = StreamPlayer.prepare(owner, config);
+```
+
+说明：
+
+- `prepare(...)` 只创建播放器和底层会话，不会自动开始播放
+- 适合先绑定回调、批量创建实例、再由业务统一调用 `play()`
+- 传入 `LifecycleOwner` 时，实例仍会在生命周期结束时自动释放
+
+### 3.3 开始播放
 
 ```java
 player.play();
@@ -132,7 +175,7 @@ player.play();
 - 如果已经在播放，调用会安全返回
 - 如果当前有异步操作正在进行，调用会安全返回
 
-### 3.3 停止播放
+### 3.4 停止播放
 
 ```java
 player.stop();
@@ -143,7 +186,7 @@ player.stop();
 - `stop()` 会停止播放
 - 如果当前同时在录制，录制也会一并停止
 
-### 3.4 切换播放源
+### 3.5 切换播放源
 
 ```java
 player.switchSource("rtsp://your-server/backup-stream");
@@ -155,7 +198,7 @@ player.switchSource("rtsp://your-server/backup-stream");
 - 如果传入的 URL 与当前 URL 相同，会直接忽略
 - 切换完成后会触发 `setOnSourceChanged(...)`
 
-### 3.5 释放播放器
+### 3.6 释放播放器
 
 ```java
 player.release();
@@ -167,7 +210,7 @@ player.release();
 - 可重复调用
 - `release()` 会解绑播放器对 `SurfaceView` 的监听，并异步销毁底层流资源
 
-### 3.6 设置音量
+### 3.7 设置音量
 
 ```java
 player.setVolume(0.5f);
@@ -181,7 +224,7 @@ player.setVolume(0.5f);
 - 音量设置会绑定在当前 `StreamPlayer` 实例上
 - 切流、断流恢复、音频组件重建后，会继续沿用最近一次设置的音量
 
-### 3.7 获取当前音量
+### 3.8 获取当前音量
 
 ```java
 float volume = player.getVolume();
@@ -192,7 +235,7 @@ float volume = player.getVolume();
 - 返回当前 `StreamPlayer` 实例维护的音量值
 - 默认值为 `1.0f`
 
-### 3.8 动态挂载预览 Surface
+### 3.9 动态挂载预览 Surface
 
 ```java
 player.attachSurface(surfaceView);
@@ -204,7 +247,7 @@ player.attachSurface(surfaceView);
 - `renderlessMode(true)` / `analysisOnly(true)` 下不要求先有 `Surface`
 - 挂载后复用当前流，不需要重新拉流
 
-### 3.9 动态移除预览 Surface
+### 3.10 动态移除预览 Surface
 
 ```java
 player.detachSurface();
@@ -215,6 +258,26 @@ player.detachSurface();
 - 适合从“分析 + 预览”回到“纯分析”模式
 - 仅移除预览，不会自动停止流
 - 与 `setBuiltinRenderEnabled(false)` 不同，这是 surface 绑定层面的切换
+
+### 3.11 YUV 导出控制
+
+```java
+YuvExportControlHandle handle = player.registerYuvProcessorWithExportControl(processor);
+if (handle != null) {
+    handle.setOutputFormat(YUVPixelFormat.NV12);
+    handle.disableExport();
+}
+```
+
+说明：
+
+- 这是面向低频导出和调试场景的入口
+- 频率由调用层自己调度，native 不会替你做 fps 限制
+- `setOutputFormat(...)` 只决定导出的 YUV 布局，不改变频率语义
+- `YUV420P` 兼容性最高；`NV12` / `NV21` 适合调用层明确要半平面输出的场景
+- 如果不需要导出，直接保持 `disableExport()`
+- 如果需要持续导出，再切换为 `enableMetadataContinuous()` 或 `enableFrameDataContinuous()`
+- 资源释放时调用 `handle.close()`
 
 ---
 
@@ -567,15 +630,17 @@ player.setOnRecordingStopped(() -> {
 
 ## 八、YUV 数据处理
 
-> 当前 YUV 暴露能力分两类：
-> 1. 软件解码链路：完整支持 `OBSERVE_ONLY / PROCESS_AND_RENDER / CUSTOM_RENDER_ONLY / IAsyncYUVProcessor`
-> 2. 硬解 + OpenGL 纹理链路：正式支持 `OBSERVE_ONLY` 同步观察回调
+> 当前 YUV 暴露能力分三类：
+> 1. 软件解码链路：支持 `OBSERVE_ONLY / PROCESS_AND_RENDER / CUSTOM_RENDER_ONLY / IAsyncYUVProcessor`，并支持导出意图控制
+> 2. 硬解 + OpenGL 纹理链路：支持 `OBSERVE_ONLY / IAsyncYUVProcessor`，并支持导出意图控制
+> 3. 导出意图控制：调用层可显式决定某个 processor 当前是否要导出，以及导出下一帧还是持续导出
 >
 > 补充说明：
 > - `decodeMode(HARDWARE) + hardwareRenderMode(OPENGL_TEXTURE)` 时，YUV 回调来自 OpenGL 离屏回读并统一导出为 `YUV420P`
 > - 这条硬解 OpenGL YUV 回调链路会引入额外 GPU -> CPU 回读与像素格式转换开销
+> - 软件解码链路和硬解 OpenGL 链路都已接入同一套导出意图控制，`disableExport()` 后都不会再继续进入 YUV 分发入口
 > - `PROCESS_AND_RENDER` / `CUSTOM_RENDER_ONLY` 当前仍主要由软件解码链路消费
-> - `IAsyncYUVProcessor` 当前仅在软件解码链路触发
+> - `IAsyncYUVProcessor` 在软件解码链路触发；在 `decodeMode(HARDWARE) + hardwareRenderMode(OPENGL_TEXTURE)` 下也可用于异步观察分析
 > - 纯硬解 Surface 直出模式不提供可用的 YUV 处理回调
 
 ### 8.1 注册处理器
@@ -600,6 +665,75 @@ IYUVFrameProcessor processor = new IYUVFrameProcessor() {
 
 boolean success = player.registerYuvProcessor(processor);
 ```
+
+### 8.1.1 注册处理器并获取导出控制句柄
+
+如果调用层希望控制导出频率，不要使用旧的“注册即持续导出”方式，改为使用导出控制句柄：
+
+```java
+YuvExportControlHandle handle = player.registerYuvProcessorWithExportControl(processor);
+if (handle != null) {
+    handle.setOutputFormat(YUVPixelFormat.NV12);
+    handle.disableExport();
+}
+```
+
+说明：
+
+- `registerYuvProcessorWithExportControl(...)` 返回 `YuvExportControlHandle`
+- `disableExport()` 表示当前不导出
+- `enableMetadataContinuous()` 表示持续导出 metadata
+- `enableFrameDataContinuous()` 表示持续导出真实 YUV
+- `requestNextMetadata()` 表示只请求下一帧 metadata
+- `requestNextFrameData()` 表示只请求下一帧真实 YUV
+- `setOutputFormat(YUVPixelFormat format)` 表示设置该导出句柄期望收到的 YUV 输出布局
+- `close()` 会关闭该导出控制句柄
+- 句柄关闭后，不应再继续调用其导出控制方法
+
+补充说明：
+
+- 上述方法都只是“当前导出意图/格式状态”的设置，不包含 native 自己的限频逻辑
+- 如果业务想做 1fps、5fps、10fps 等限频，请继续用 `requestNextFrameData()` / `requestNextMetadata()` 自己调度
+- `setOutputFormat(...)` 会影响 native 侧 readback / YUV 组包成本：
+  - 硬解 OpenGL 链路下，请求 `NV12` 时可直接输出半平面 UV，减少 CPU 拆 U/V 成本
+  - 请求 `YUV420P` 时，会回到兼容性优先的平面输出
+  - 请求 `NV21` 时，会输出 VU 交错布局
+- 同一流如果多个导出句柄对输出格式要求冲突，native 会回退到 `YUV420P`
+
+### 8.1.2 用 one-shot 控制导出频率
+
+如果业务想要 1fps、5fps 之类的导出频率，频率应由调用层自己调度，而不是交给 native 推导。
+
+示例：
+
+```java
+private final Handler yuvHandler = new Handler(Looper.getMainLooper());
+private YuvExportControlHandle yuvHandle;
+private final Runnable requestYuvOnce = new Runnable() {
+    @Override
+    public void run() {
+        if (yuvHandle != null && !yuvHandle.isClosed()) {
+            yuvHandle.requestNextFrameData();
+        }
+        yuvHandler.postDelayed(this, 200L); // 5fps
+    }
+};
+
+yuvHandle = player.registerYuvProcessorWithExportControl(processor);
+if (yuvHandle != null) {
+    yuvHandle.setOutputFormat(YUVPixelFormat.NV12);
+    yuvHandle.disableExport();
+    yuvHandler.post(requestYuvOnce);
+}
+```
+
+这类 one-shot 调度适合：
+
+- AI 低频分析
+- 偶发导出一帧做调试
+- 控制 1fps / 5fps / 10fps 的 CPU 回读开销
+
+如果业务更关心吞吐而不是兼容性，建议优先尝试 `YUVPixelFormat.NV12`。
 
 ### 8.2 注销处理器
 
@@ -721,7 +855,14 @@ player.registerYuvProcessor(asyncProcessor);
 - 传入的 `frame` 为异步专用 owned snapshot，可安全跨线程持有
 - 可通过 `getSnapshotCopyMode()` 控制复制粒度，如仅复制亮度平面
 - 异步任务超时后会被标记为失败并从 Native 跟踪队列移除
-- 当前仅软件解码链路触发，不适用于硬解 OpenGL 的 YUV 观察回调
+- 当前用于软件解码与硬解 OpenGL 观察分析链路，不直接影响硬件渲染结果
+- 如果没有 active export intent，native 不会再为这些处理器付出多余的 readback / YUV 构造成本
+
+补充：
+
+- 软件解码链路和硬解 OpenGL 链路都支持同一套导出意图控制
+- `disableExport()` / `requestNextFrameData()` / `enableFrameDataContinuous()` 并不只针对硬解
+- `setOutputFormat(...)` 也不只针对硬解；软件解码链路同样会按目标格式把 `YUVFrameInfo.format` 暴露给调用层
 
 ### 8.6 内置渲染控制
 
@@ -736,7 +877,18 @@ int count = player.getYuvProcessorCount();
 - `setBuiltinRenderEnabled(false)` 主要用于软件解码下的 `CUSTOM_RENDER_ONLY`
 - 硬解模式下该设置不会关闭 MediaCodec 默认渲染
 
-### 8.7 `YUVFrameInfo` 常用字段
+### 8.7 调试页示例
+
+`HardwareGlRenderDebugActivity` 已接入 one-shot 导出控制：
+
+- 平时 `disableExport()`
+- 注册后先 `setOutputFormat(YUVPixelFormat.NV12)`
+- 点击“保存YUV帧”时调用 `requestNextFrameData()`
+- native 只在下一帧承担 YUV 导出成本
+
+这类接入适合调试、离线验证和低频导出，不适合作为持续高频导出策略。
+
+### 8.8 `YUVFrameInfo` 常用字段
 
 - `streamId`
 - `width / height`
@@ -753,7 +905,7 @@ int count = player.getYuvProcessorCount();
 - 如果需要长期持有，请复制数据或调用转换方法
 - 在线路 `HARDWARE + OPENGL_TEXTURE` 下，同步观察回调收到的格式默认统一为 `YUV420P`
 
-### 8.8 YUV 统计
+### 8.9 YUV 统计
 
 ```java
 YuvPerformanceStats perfStats = player.getYuvPerformanceStats();
