@@ -1,12 +1,13 @@
-# Android API 参考文档 更新时间2026-07-01
+# Android API 参考文档 更新时间2026-08-07
 
-本文档介绍 FFmpegStreamPlayer Android 调用层的所有 API 使用方法。
+
+本文档介绍 FFmpegStreamPlayer SDK 面向 Android 应用提供的公开 API，包括播放器生命周期、播放配置、事件回调、截图、录制和 YUV 数据处理能力。
 
 ---
 
 ## 目录
 
-- [一、接入原则](#一接入原则)
+- [一、接入方式](#一接入方式)
 - [二、快速开始](#二快速开始)
 - [三、StreamPlayer 核心 API](#三streamplayer-核心-api)
 - [四、事件回调](#四事件回调)
@@ -22,17 +23,19 @@
 
 ## 一、接入方式
 
-普通业务页面使用 `StreamPlayer`：
+常规播放场景使用 `StreamPlayer`：
 
 - 最短接入：`StreamPlayer.play(surfaceView, url)`
 - 需要页面销毁时自动释放：`StreamPlayer.play(owner, surfaceView, url)`
 - 需要先创建、稍后手动开始：`StreamPlayer.prepare(...)`
 - 需要调参：`StreamPlayer.playWithConfig(...)`
 
+默认播放策略为：超低延迟、硬解 `SURFACE_DIRECT`、关闭音频、RTSP TCP、开启 KeepAlive 和断流恢复。
+
 ### 1.1 生命周期
 
 - 传入 `LifecycleOwner` 时，播放器会在对应生命周期结束时自动释放
-- 不传入 `LifecycleOwner` 时，需要业务层自己调用 `release()`
+- 不传入 `LifecycleOwner` 时，应用需要在不再播放时调用 `release()`
 
 ---
 
@@ -40,7 +43,7 @@
 
 ### 2.1 引入依赖
 
-在 `app/build.gradle` 中添加：
+在 `app/build.gradle.kts` 中添加：
 
 ```kotlin
 dependencies {
@@ -54,8 +57,11 @@ dependencies {
 
 ```xml
 <uses-permission android:name="android.permission.INTERNET" />
-<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
 ```
+
+播放网络流只需要 `INTERNET`。截图、录制如果写入应用专属目录，不需要
+`WRITE_EXTERNAL_STORAGE`；如果要写入系统相册或公共媒体目录，应使用 MediaStore。
+仅面向 Android 9（API 28）及以下并直接写公共外部存储时，才需要按旧版存储规则申请写权限。
 
 ### 2.3 最短播放示例
 
@@ -79,8 +85,8 @@ StreamPlayer player = StreamPlayer.play(this, surfaceView, "rtsp://your-server/s
 
 ```java
 StreamConfig config = new StreamConfig.Builder("rtsp://your-server/stream")
-        .audioEnabled(true)
-        .decodeMode(StreamConfig.DecodeMode.SOFTWARE)
+        .video(VideoOptions.software(StreamConfig.SoftwareRenderMode.OPENGL))
+        .audio(AudioOptions.enabled())
         .build();
 
 StreamPlayer player = StreamPlayer.playWithConfig(this, surfaceView, config);
@@ -92,7 +98,7 @@ StreamPlayer player = StreamPlayer.playWithConfig(this, surfaceView, config);
 
 ```java
 StreamConfig config = new StreamConfig.Builder("rtsp://your-server/stream")
-        .audioEnabled(true)
+        .audio(AudioOptions.enabled())
         .build();
 
 StreamPlayer player = StreamPlayer.prepare(this, surfaceView, config)
@@ -152,7 +158,7 @@ StreamPlayer player = StreamPlayer.prepare(surfaceView, config);
 StreamPlayer player = StreamPlayer.prepare(owner, surfaceView, config);
 ```
 
-如果当前是 headless / analysis-only 场景，也可以只传配置：
+如果配置已经通过 `allowStartWithoutSurface(true)` 明确允许无 Surface 启动，也可以只传配置：
 
 ```java
 StreamPlayer player = StreamPlayer.prepare(owner, config);
@@ -160,8 +166,8 @@ StreamPlayer player = StreamPlayer.prepare(owner, config);
 
 说明：
 
-- `prepare(...)` 只创建播放器和底层会话，不会自动开始播放
-- 适合先绑定回调、批量创建实例、再由业务统一调用 `play()`
+- `prepare(...)` 只创建播放器和播放会话，不会自动开始播放
+- 适合先绑定回调、批量创建实例，再由应用统一调用 `play()`
 - 传入 `LifecycleOwner` 时，实例仍会在生命周期结束时自动释放
 
 ### 3.3 开始播放
@@ -172,8 +178,8 @@ player.play();
 
 说明：
 
-- 如果已经在播放，调用会安全返回
-- 如果当前有异步操作正在进行，调用会安全返回
+- 如果播放器已经开始播放，不会重复发起播放操作
+- 如果播放器正在执行其他异步操作，本次调用不会发起新的播放操作
 
 ### 3.4 停止播放
 
@@ -208,20 +214,28 @@ player.release();
 
 - 调用后播放器不可继续使用
 - 可重复调用
-- `release()` 会解绑播放器对 `SurfaceView` 的监听，并异步销毁底层流资源
+- `release()` 会解绑 `SurfaceView`，并释放播放器占用的相关资源
 
 ### 3.7 设置音量
 
+默认配置关闭音频。需要声音时，应在创建播放器时启用音频：
+
 ```java
+StreamConfig config = new StreamConfig.Builder(url)
+        .audio(AudioOptions.enabled())
+        .build();
+
+StreamPlayer player = StreamPlayer.playWithConfig(this, surfaceView, config);
 player.setVolume(0.5f);
 ```
 
 说明：
 
+- `setVolume()` 只调整已经启用的音频输出，不会启用音频
 - 音量范围为 `0.0f ~ 1.0f`
 - `0.0f` 表示静音，`1.0f` 表示原始音量
 - 超出范围会抛出 `IllegalArgumentException`
-- 音量设置会绑定在当前 `StreamPlayer` 实例上
+- 音频渲染器尚未就绪时会先缓存设置值
 - 切流、断流恢复、音频组件重建后，会继续沿用最近一次设置的音量
 
 ### 3.8 获取当前音量
@@ -234,6 +248,7 @@ float volume = player.getVolume();
 
 - 返回当前 `StreamPlayer` 实例维护的音量值
 - 默认值为 `1.0f`
+- 返回值不表示音频是否启用；是否启用应读取 `config.getAudioOptions().isEnabled()`
 
 ### 3.9 动态挂载预览 Surface
 
@@ -243,8 +258,8 @@ player.attachSurface(surfaceView);
 
 说明：
 
-- 适合先 headless 分析、后续再上屏预览的场景
-- `renderlessMode(true)` / `analysisOnly(true)` 下不要求先有 `Surface`
+- 适合先进行无界面分析、后续再显示预览画面的场景
+- 配置 `allowStartWithoutSurface(true)`，并选择软件解码或硬解 `CPU_FRAME_OPENGL` 后，启动时不要求提供 `Surface`
 - 挂载后复用当前流，不需要重新拉流
 
 ### 3.10 动态移除预览 Surface
@@ -259,7 +274,7 @@ player.detachSurface();
 - 仅移除预览，不会自动停止流
 - 与 `setBuiltinRenderEnabled(false)` 不同，这是 surface 绑定层面的切换
 
-### 3.11 YUV 导出控制
+### 3.11 YUV 数据导出控制
 
 ```java
 YuvExportControlHandle handle = player.registerYuvProcessorWithExportControl(processor);
@@ -271,19 +286,19 @@ if (handle != null) {
 
 说明：
 
-- 这是面向低频导出和调试场景的入口
-- 频率由调用层自己调度，native 不会替你做 fps 限制
+- 适用于按需取帧、低频分析或持续接收 YUV 数据
+- SDK 不会自动限制导出帧率；应用可通过单帧请求方法自行控制频率
 - `setOutputFormat(...)` 只决定导出的 YUV 布局，不改变频率语义
-- `YUV420P` 兼容性最高；`NV12` / `NV21` 适合调用层明确要半平面输出的场景
+- `YUV420P` 适用范围最广；`NV12` / `NV21` 适合需要半平面输出的场景
 - 如果不需要导出，直接保持 `disableExport()`
 - 如果需要持续导出，再切换为 `enableMetadataContinuous()` 或 `enableFrameDataContinuous()`
-- 资源释放时调用 `handle.close()`
+- 不再使用时先调用 `handle.close()`，再通过 `unregisterYuvProcessor(processor)` 注销处理器
 
 ---
 
 ## 四、事件回调
 
-`StreamPlayer` 支持轻量事件挂点，不要求业务实现一个“大 Listener”。
+`StreamPlayer` 为各类事件提供独立的回调设置方法，应用只需注册所关注的事件。
 
 ### 4.1 状态变化
 
@@ -297,7 +312,20 @@ player.setOnStateChanged(state -> {
 
 ```java
 player.setOnPlaybackStarted(videoInfo -> {
-    Log.i(TAG, "播放成功: " + videoInfo.width + "x" + videoInfo.height);
+    if (videoInfo != null) {
+        Log.i(TAG, "播放成功: " + videoInfo.width + "x" + videoInfo.height);
+    } else {
+        Log.i(TAG, "播放成功（当前源没有视频轨）");
+    }
+});
+```
+
+当媒体源不包含视频轨时，`videoInfo` 可能为 `null`。需要同时判断视频轨和音频轨时，使用媒体信息回调：
+
+```java
+player.setOnMediaInfoReady(mediaInfo -> {
+    Log.i(TAG, "hasVideo=" + mediaInfo.hasVideo +
+            ", hasAudio=" + mediaInfo.hasAudio);
 });
 ```
 
@@ -343,8 +371,9 @@ player.setOnError((errorCode, errorMessage) -> {
 
 ### 4.8 回调补充说明
 
-- 回调默认在哪个线程触发，不应在文档里做强依赖假设；如果要更新 UI，建议自行切回主线程
-- `setOnStateChanged(...)`、`setOnPlaybackStarted(...)`、`setOnRecordingStarted(...)`、`setOnError(...)` 在某些场景下会做状态回放，方便页面晚绑定
+- 事件回调不保证在主线程触发；更新 Android View 前，应切换到主线程
+- 注册 `setOnStateChanged(...)` 后会立即收到当前状态
+- 如果播放器已经开始播放、正在录制、已经取得媒体信息或已有错误，注册对应回调后会立即收到最近一次结果
 - 所有 `setOnXxx(...)` 方法都返回 `StreamPlayer`，支持链式调用
 
 ---
@@ -361,107 +390,109 @@ StreamPlayer.play(surfaceView, url);
 
 ```java
 StreamConfig config = new StreamConfig.Builder(url)
-        .decodeMode(StreamConfig.DecodeMode.HARDWARE)
-        .audioEnabled(true)
-        .rtspTransport(StreamConfig.TransportProtocol.AUTO)
-        .bufferSize(4096)
-        .timeout(10000)
-        .enableFastSeek(true)
-        .hardwareRenderMode(StreamConfig.HardwareRenderMode.SURFACE_DIRECT)
-        .renderlessMode(false)
-        .analysisOnly(false)
-        .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY)
-        .clockPolicy(StreamConfig.ClockPolicy.AUTO)
-        .audioInitBufferMs(40)
-        .recoveryEnabled(true)
-        .recoveryMaxAttempts(3)
-        .recoveryIntervalMs(300)
-        .recoveryNoPacketTimeoutMs(1500)
-        .recoveryConnectTimeoutMs(3000)
+        .latencyMode(StreamConfig.LatencyMode.LOW_LATENCY)
+        .video(VideoOptions.software(
+                StreamConfig.SoftwareRenderMode.OPENGL,
+                4))
+        .audio(AudioOptions.builder()
+                .enabled(true)
+                .initialBufferMs(80)
+                .build())
+        .network(NetworkOptions.builder()
+                .rtspTransport(StreamConfig.TransportProtocol.TCP)
+                .connectTimeoutMs(3000)
+                .readTimeoutMs(5000)
+                .socketBufferBytes(32768)
+                .keepAliveEnabled(true)
+                .keepAliveIntervalMs(30000)
+                .build())
+        .recovery(RecoveryOptions.builder()
+                .enabled(true)
+                .maxAttempts(3)
+                .retryIntervalMs(300)
+                .noPacketTimeoutMs(1500)
+                .connectTimeoutMs(3000)
+                .build())
         .build();
 ```
 
 ### 5.2 常用配置项说明
 
-- `decodeMode(DecodeMode)`
-  解码模式，支持 `HARDWARE / SOFTWARE`。默认 `HARDWARE`。
-- `hardwareRenderMode(HardwareRenderMode)`
-  硬解渲染模式，仅在 `decodeMode(HARDWARE)` 下可设置。支持：
-  - `SURFACE_DIRECT`：默认模式，MediaCodec 直接渲染到 Surface，预览开销最低
-  - `OPENGL_TEXTURE`：硬解 + OpenGL 纹理渲染，适合低延迟预览、截图、录制，以及 YUV 观察回调；如需不传 `SurfaceView` 先启动，再后续上屏，需同时开启 `renderlessMode(true)`
-  - `CPU_FRAME_OPENGL`：硬解输出 CPU 帧后再走 OpenGL 上传，属于特定调试/兼容模式，性能不如前两者
-- `softwareRenderMode(SoftwareRenderMode)`
-  软解渲染模式，仅在 `decodeMode(SOFTWARE)` 下可设置。支持：
-  - `OPENGL`：默认模式，软解后走 OpenGL 渲染
-  - `SURFACE`：软解后走软件渲染输出
-- `audioEnabled(boolean)`
-  是否启用音频。
-- `rtspTransport(TransportProtocol)`
-  RTSP 传输协议，可选 `AUTO / TCP / UDP / MULTICAST`。
-- `rtspKeepAliveEnabled(boolean)`
-  是否启用 RTSP Keep-Alive。
-- `rtspKeepAliveInterval(int)`
-  RTSP Keep-Alive 间隔，单位秒。
-- `bufferSize(int)`
-  网络缓冲区大小。
-- `timeout(int)`
-  超时时间，单位毫秒。
-- `enableFastSeek(boolean)`
-  低延迟模式下是否启用更激进的 fastseek 策略。
-- `renderlessMode(boolean)`
-  正式启用“无渲染可启动”模式。该模式下播放器可以在没有 `SurfaceView` 的情况下完成建流、解码、YUV 输出，后续仍可通过 `attachSurface(...)` 动态挂载预览。
-- `analysisOnly(boolean)`
-  面向 AI / 统计场景的纯分析模式。会隐式启用 `renderlessMode(true)`，用于表达“不以上屏为前提”的播放语义。
-- `latencyMode(LatencyMode)`
-  延迟模式，可选 `BALANCED / ULTRA_LOW_LATENCY`。
-- `clockPolicy(ClockPolicy)`
-  主时钟策略，可选 `AUTO / AUDIO_MASTER / VIDEO_MASTER`。
-- `audioInitBufferMs(int)`
-  音频初始化缓冲时长，单位毫秒。
+- `latencyMode(LatencyMode)`：整套播放策略的首选入口。
+  - `ULTRA_LOW_LATENCY`：约 1 帧队列，只保留最新待播数据，积极追帧；延迟最低，默认值
+  - `LOW_LATENCY`：约 3 帧队列，明显落后时追帧，兼顾延迟和抗抖动
+  - `SMOOTH`：约 6 帧队列，不主动丢晚帧，流畅优先
+- `video(VideoOptions)`：以一个配置项同时选择解码方式与对应渲染模式，避免产生无效搭配。
+  - `VideoOptions.hardware(SURFACE_DIRECT)`：硬件解码并直接输出到 Surface；默认模式，处理开销最低
+  - `VideoOptions.hardware(OPENGL_TEXTURE)`：硬件解码并使用 OpenGL 纹理渲染；适合 GPU 后处理和 YUV 观察
+  - `VideoOptions.hardware(CPU_FRAME_OPENGL)`：硬件解码并通过 CPU 帧进行 OpenGL 渲染；支持无 Surface 启动
+  - `VideoOptions.software(OPENGL)`：软解 + OpenGL
+  - `VideoOptions.software(SURFACE)`：软解 + Surface
+  - `VideoOptions.software(renderMode, decodeThreads)`：显式指定软解线程；`0` 表示 SDK 自动选择
+- `audio(AudioOptions)`：音频开关、初始化缓冲与主时钟策略。默认 `AudioOptions.disabled()`。
+  - `AudioOptions.enabled()`：启用音频，默认初始化缓冲为 60ms
+  - `AudioOptions.disabled()`：关闭音频，也是 `StreamConfig` 默认值
+  - `AudioOptions.builder()`：默认启用音频；可继续设置 `enabled(...)`、`clockPolicy(...)` 和 `initialBufferMs(...)`
+  - `AudioOptions.builder().clockPolicy(...)`：可选 `AUTO / AUDIO_MASTER / VIDEO_MASTER`
+  - `initialBufferMs` 有效范围为 `20..1000`
+- `network(NetworkOptions)`：RTSP 传输、连接/读取超时、socket 缓冲、KeepAlive 和 HTTP(S) 代理。
+  - RTSP 公开传输协议为 `TCP / UDP / MULTICAST`，默认 `TCP`
+  - 配置 HTTP(S) 代理后，RTSP 自动使用 HTTP(S) 隧道
+  - `connectTimeoutMs / readTimeoutMs` 默认均为 3000ms，有效范围为 `500..60000`
+  - `socketBufferBytes` 默认 8192，有效范围为 `512..4194304`
+  - `keepAliveIntervalMs` 默认 30000ms，有效范围为 `1000..300000`
+  - `proxy(url, username, password)`：设置 HTTP(S) 代理；不需要身份认证时，用户名和密码均传 `null`
+  - 代理只接受 `http://`、`https://` 或不带协议的 `host:port`；账号和密码必须同时提供
+- `recovery(RecoveryOptions)`：断流恢复开关、连续最大尝试次数、重试间隔、无包阈值和单次恢复连接超时；可通过 `RecoveryOptions.disabled()` 关闭自动恢复。
+- `allowStartWithoutSurface(boolean)`：允许无 Surface 启动；支持软解或硬解 `CPU_FRAME_OPENGL`，不支持硬解 `SURFACE_DIRECT` / `OPENGL_TEXTURE`。
 
 补充说明：
 
-- `decodeMode(HARDWARE)` 下只能设置 `hardwareRenderMode(...)`，不能再设置 `softwareRenderMode(...)`
-- `decodeMode(SOFTWARE)` 下只能设置 `softwareRenderMode(...)`，不能再设置 `hardwareRenderMode(...)`
-- 默认配置等价于：硬解 + `SURFACE_DIRECT`
-- 如果使用 `hardwareRenderMode(OPENGL_TEXTURE)` 且希望“先不传 `SurfaceView` 启动，后续再 `attachSurface(...)` 上屏”，必须同时设置 `renderlessMode(true)`
-- 如果你的目标是“硬解 + OpenGL + 低延迟显示”，推荐：
+- 默认配置为：`ULTRA_LOW_LATENCY` + 硬解 `SURFACE_DIRECT` + 关闭音频 + RTSP TCP + KeepAlive + 断流恢复
+- 延迟模式会统一调整解码、数据缓冲、帧队列、晚帧处理和时钟策略，一般不需要逐项调节
+- 解码与渲染通过 `VideoOptions.hardware(...)` / `VideoOptions.software(...)` 一次性组合，不能混用硬解和软解的渲染模式
+- `VideoOptions.software(renderMode, decodeThreads)` 的线程数范围为 `0..64`；`0` 才表示 SDK 自动选择
+- 配置代理时，RTSP 实际传输会切换成 HTTP(S) 隧道，`rtspTransport(...)` 不再决定 UDP/TCP
+- 如果软解性能不足或网络抖动导致超低延迟模式下频繁丢帧、画面卡顿，可先切换到 `LOW_LATENCY`；仍不稳定时再切换到 `SMOOTH`。缓冲越多，播放越平稳，但端到端延迟也会相应增加
+- 如需“硬解 + OpenGL + 低延迟显示”，推荐：
 
 ```java
 new StreamConfig.Builder(url)
-        .decodeMode(StreamConfig.DecodeMode.HARDWARE)
-        .hardwareRenderMode(StreamConfig.HardwareRenderMode.OPENGL_TEXTURE)
+        .video(VideoOptions.hardware(StreamConfig.HardwareRenderMode.OPENGL_TEXTURE))
         .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY)
         .build();
 ```
 
-- `setBuiltinRenderEnabled(false)` 是运行时渲染开关，不等同于 headless 模式本身
-- `analysisOnly(true)` 会隐式启用 `renderlessMode(true)`，并要求 `audioEnabled(false)`
+- `setBuiltinRenderEnabled(false)` 是运行时渲染开关，不代表播放器可以在无 Surface 条件下启动
 
-### 5.3 Headless 分析示例
+### 5.3 无 Surface 分析示例
 
 ```java
 StreamConfig config = new StreamConfig.Builder(url)
-        .analysisOnly(true)
-        .audioEnabled(false)
+        .video(VideoOptions.software())
+        .audio(AudioOptions.disabled())
+        .allowStartWithoutSurface(true)
         .build();
 
-StreamPlayer player = StreamPlayer.playWithConfig(this, config);
+StreamPlayer player = StreamPlayer.prepare(this, config);
 
-player.setOnPlaybackStarted(videoInfo -> {
-    player.registerYuvProcessor(new IYUVFrameProcessor() {
-        @Override
-        public YUVProcessMode getProcessMode() {
-            return YUVProcessMode.OBSERVE_ONLY;
-        }
+IYUVFrameProcessor processor = new IYUVFrameProcessor() {
+    @Override
+    public YUVProcessMode getProcessMode() {
+        return YUVProcessMode.OBSERVE_ONLY;
+    }
 
-        @Override
-        public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
-            Log.i(TAG, "分析帧: " + frame.width + "x" + frame.height);
-            return YUVProcessResult.passthrough();
-        }
-    });
-});
+    @Override
+    public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
+        Log.i(TAG, "分析帧: " + frame.width + "x" + frame.height);
+        return YUVProcessResult.passthrough();
+    }
+};
+
+if (!player.registerYuvProcessor(processor)) {
+    throw new IllegalStateException("YUV processor registration failed");
+}
+player.play();
 
 player.attachSurface(surfaceView);   // 需要预览时再挂载
 player.detachSurface();              // 回到纯分析模式
@@ -469,24 +500,31 @@ player.detachSurface();              // 回到纯分析模式
 
 ### 5.4 断流恢复相关参数
 
-- `recoveryEnabled(boolean)`
-  是否启用 native 自动断流恢复。通常建议保持开启。
-- `recoveryMaxAttempts(int)`
-  最大恢复尝试次数。
-- `recoveryIntervalMs(int)`
+- `RecoveryOptions.builder().enabled(boolean)`
+  是否启用 SDK 自动断流恢复。通常建议保持开启。
+- `maxAttempts(int)`
+  最大连续恢复尝试次数；恢复成功后重新计数。
+- `retryIntervalMs(int)`
   两次恢复之间的等待时间。
-- `recoveryNoPacketTimeoutMs(int)`
+- `noPacketTimeoutMs(int)`
   连续无包多久判定为坏流。
-- `recoveryConnectTimeoutMs(int)`
+- `connectTimeoutMs(int)`
   单次恢复连接等待上限。
 
-推荐默认值：
+默认值：
 
-- `recoveryEnabled=true`
-- `recoveryMaxAttempts=3`
-- `recoveryIntervalMs=300`
-- `recoveryNoPacketTimeoutMs=1500`
-- `recoveryConnectTimeoutMs=3000`
+- `enabled=true`
+- `maxAttempts=3`
+- `retryIntervalMs=300`
+- `noPacketTimeoutMs=1500`
+- `connectTimeoutMs=3000`
+
+参数边界：
+
+- `maxAttempts`：`1..20`
+- `retryIntervalMs`：`50..10000`
+- `noPacketTimeoutMs`：`200..30000`
+- `connectTimeoutMs`：`500..30000`，并且不能小于 `noPacketTimeoutMs`
 
 ---
 
@@ -508,7 +546,9 @@ FrameCaptureRequest request = new FrameCaptureRequest.Builder()
         .quality(90)
         .timeoutMs(2000)
         .imageFormat(FrameCaptureRequest.ImageFormat.JPEG)
-        .outputPath("/sdcard/Movies/capture_01.jpg")
+        .outputPath(new File(
+                context.getExternalFilesDir(Environment.DIRECTORY_PICTURES),
+                "capture_01.jpg").getAbsolutePath())
         .returnBytes(false)
         .returnBitmap(false)
         .build();
@@ -517,6 +557,8 @@ player.captureFrame(request, result -> {
     Log.i(TAG, "截图成功: " + result.getOutputPath());
 });
 ```
+
+应用应处理 `getExternalFilesDir(...)` 返回 `null` 的情况，或改用始终可用的 `context.getFilesDir()`。
 
 ### 6.3 同时处理成功和失败
 
@@ -538,7 +580,7 @@ player.captureFrame(
 - `quality(int)`
   编码质量，范围 `1~100`。
 - `timeoutMs(int)`
-  截图超时时间。
+  截图超时时间，有效范围 `100..15000`，默认 1500ms。
 - `outputPath(String)`
   输出文件路径。
 - `returnBitmap(boolean)`
@@ -546,7 +588,7 @@ player.captureFrame(
 - `returnBytes(boolean)`
   是否返回图片字节数组。
 - `imageFormat(ImageFormat)`
-  图片格式，目前支持 `JPEG / PNG`。
+  图片格式，支持 `JPEG / PNG`。
 
 ### 6.5 `FrameCaptureResult` 常用字段
 
@@ -569,18 +611,20 @@ player.captureFrame(
 - `recycleBitmap()`
   主动释放 Bitmap 内存。
 
-### 6.6 截图错误码
+### 6.6 截图错误
 
-错误码定义在 `FrameCaptureErrorCode`：
+推荐入口 `StreamPlayer.captureFrame(...)` 的失败回调类型是
+`StreamPlayer.OnErrorListener`，收到的是 `StreamErrorCode` 和错误文本：
 
-- `CAPTURE_ERROR_INVALID_ARGUMENT (-20001)`
-- `CAPTURE_ERROR_UNSUPPORTED (-20002)`
-- `CAPTURE_ERROR_SURFACE_NOT_READY (-20003)`
-- `CAPTURE_ERROR_CAPTURE_IN_PROGRESS (-20004)`
-- `CAPTURE_ERROR_PIXEL_COPY_FAILED (-20005)`
-- `CAPTURE_ERROR_IO_FAILED (-20006)`
-- `CAPTURE_ERROR_TIMEOUT (-20007)`
-- `CAPTURE_ERROR_INTERNAL (-20008)`
+```java
+player.captureFrame(request, result -> {
+    // success
+}, (errorCode, errorMessage) -> {
+    Log.e(TAG, "capture failed: " + errorCode + ", " + errorMessage);
+});
+```
+
+应用应根据 `StreamErrorCode` 判断错误类型，并将错误文本用于日志记录或用户提示。
 
 ### 6.7 使用建议
 
@@ -595,8 +639,13 @@ player.captureFrame(
 ### 7.1 开始录制
 
 ```java
-player.startRecording("/sdcard/record.mp4");
+File outputFile = new File(
+        context.getExternalFilesDir(Environment.DIRECTORY_MOVIES),
+        "record.mp4");
+player.startRecording(outputFile.getAbsolutePath());
 ```
+
+应用同样应处理 `getExternalFilesDir(...)` 返回 `null` 的情况。
 
 可配合事件监听：
 
@@ -622,26 +671,27 @@ player.setOnRecordingStopped(() -> {
 
 ### 7.3 录制补充说明
 
-- 重复调用 `startRecording()`，在当前实现下会安全返回
-- 如果调用 `stop()`，当前流上的录制也会一并停止
+- 已经处于录制状态时，再次调用 `startRecording()` 不会启动第二个录制任务
+- `outputPath` 应指向应用有写权限的完整文件路径；写入公共媒体目录应使用 MediaStore，或由应用自行迁移文件
+- 如果调用 `stop()`，当前播放会话的录制也会一并停止
 - 如果调用 `release()`，录制状态也会被清理
 
 ---
 
 ## 八、YUV 数据处理
 
-> 当前 YUV 暴露能力分三类：
-> 1. 软件解码链路：支持 `OBSERVE_ONLY / PROCESS_AND_RENDER / CUSTOM_RENDER_ONLY / IAsyncYUVProcessor`，并支持导出意图控制
-> 2. 硬解 + OpenGL 纹理链路：支持 `OBSERVE_ONLY / IAsyncYUVProcessor`，并支持导出意图控制
-> 3. 导出意图控制：调用层可显式决定某个 processor 当前是否要导出，以及导出下一帧还是持续导出
+> YUV 数据处理能力按视频模式分为以下几类：
+> 1. 软件解码：支持 `OBSERVE_ONLY / PROCESS_AND_RENDER / CUSTOM_RENDER_ONLY / IAsyncYUVProcessor`，并支持导出控制
+> 2. 硬解 `OPENGL_TEXTURE`：支持 `OBSERVE_ONLY / IAsyncYUVProcessor`，并支持导出控制
+> 3. 硬解 + Surface 直出：不提供 CPU 可访问的 YUV 数据
 >
 > 补充说明：
-> - `decodeMode(HARDWARE) + hardwareRenderMode(OPENGL_TEXTURE)` 时，YUV 回调来自 OpenGL 离屏回读并统一导出为 `YUV420P`
-> - 这条硬解 OpenGL YUV 回调链路会引入额外 GPU -> CPU 回读与像素格式转换开销
-> - 软件解码链路和硬解 OpenGL 链路都已接入同一套导出意图控制，`disableExport()` 后都不会再继续进入 YUV 分发入口
-> - `PROCESS_AND_RENDER` / `CUSTOM_RENDER_ONLY` 当前仍主要由软件解码链路消费
-> - `IAsyncYUVProcessor` 在软件解码链路触发；在 `decodeMode(HARDWARE) + hardwareRenderMode(OPENGL_TEXTURE)` 下也可用于异步观察分析
-> - 纯硬解 Surface 直出模式不提供可用的 YUV 处理回调
+> - `VideoOptions.hardware(OPENGL_TEXTURE)` 支持将画面转换为 CPU 可访问的 YUV 数据；默认格式为 `YUV420P`，导出控制句柄还可请求 `NV12 / NV21`
+> - 硬解 `OPENGL_TEXTURE` 的 YUV 回调会增加 GPU 到 CPU 的数据传输和像素格式转换开销
+> - 软件解码和硬解 `OPENGL_TEXTURE` 均支持导出控制；调用 `disableExport()` 后，处理器不再收到 YUV 导出数据
+> - `PROCESS_AND_RENDER` / `CUSTOM_RENDER_ONLY` 仅支持软件解码
+> - `IAsyncYUVProcessor` 支持软件解码；在 `VideoOptions.hardware(OPENGL_TEXTURE)` 下也可用于异步观察分析
+> - 硬解 `SURFACE_DIRECT` 不支持 YUV 处理回调
 
 ### 8.1 注册处理器
 
@@ -668,7 +718,7 @@ boolean success = player.registerYuvProcessor(processor);
 
 ### 8.1.1 注册处理器并获取导出控制句柄
 
-如果调用层希望控制导出频率，不要使用旧的“注册即持续导出”方式，改为使用导出控制句柄：
+如果应用需要按需获取帧数据或控制导出频率，应使用带导出控制句柄的注册方法：
 
 ```java
 YuvExportControlHandle handle = player.registerYuvProcessorWithExportControl(processor);
@@ -681,28 +731,29 @@ if (handle != null) {
 说明：
 
 - `registerYuvProcessorWithExportControl(...)` 返回 `YuvExportControlHandle`
-- `disableExport()` 表示当前不导出
-- `enableMetadataContinuous()` 表示持续导出 metadata
-- `enableFrameDataContinuous()` 表示持续导出真实 YUV
-- `requestNextMetadata()` 表示只请求下一帧 metadata
-- `requestNextFrameData()` 表示只请求下一帧真实 YUV
+- 新建句柄初始就是 `DISABLED`；`disableExport()` 可显式恢复为不导出状态
+- `enableMetadataContinuous()` 表示持续导出帧元数据
+- `enableFrameDataContinuous()` 表示持续导出完整 YUV 帧数据
+- `requestNextMetadata()` 表示只请求下一帧的元数据
+- `requestNextFrameData()` 表示只请求下一帧的完整 YUV 数据
 - `setOutputFormat(YUVPixelFormat format)` 表示设置该导出句柄期望收到的 YUV 输出布局
 - `close()` 会关闭该导出控制句柄
+- `close()` 不等同于注销处理器；完整清理还需要 `unregisterYuvProcessor(processor)`
 - 句柄关闭后，不应再继续调用其导出控制方法
 
 补充说明：
 
-- 上述方法都只是“当前导出意图/格式状态”的设置，不包含 native 自己的限频逻辑
-- 如果业务想做 1fps、5fps、10fps 等限频，请继续用 `requestNextFrameData()` / `requestNextMetadata()` 自己调度
-- `setOutputFormat(...)` 会影响 native 侧 readback / YUV 组包成本：
-  - 硬解 OpenGL 链路下，请求 `NV12` 时可直接输出半平面 UV，减少 CPU 拆 U/V 成本
-  - 请求 `YUV420P` 时，会回到兼容性优先的平面输出
+- 上述方法只设置导出模式与输出格式，不提供自动帧率限制
+- 应用如需 1fps、5fps、10fps 等固定频率，可定时调用 `requestNextFrameData()` / `requestNextMetadata()`
+- `setOutputFormat(...)` 会影响 YUV 数据转换和内存开销：
+  - 硬解 `OPENGL_TEXTURE` 下，请求 `NV12` 可减少 U、V 平面拆分开销
+  - 请求 `YUV420P` 时，输出三个独立的 Y、U、V 平面
   - 请求 `NV21` 时，会输出 VU 交错布局
-- 同一流如果多个导出句柄对输出格式要求冲突，native 会回退到 `YUV420P`
+- 同一播放器存在多个导出句柄且格式要求不一致时，SDK 统一输出 `YUV420P`
 
-### 8.1.2 用 one-shot 控制导出频率
+### 8.1.2 使用单帧请求控制导出频率
 
-如果业务想要 1fps、5fps 之类的导出频率，频率应由调用层自己调度，而不是交给 native 推导。
+如需按 1fps、5fps 等固定频率导出，应用可以定时请求下一帧数据：
 
 示例：
 
@@ -727,19 +778,23 @@ if (yuvHandle != null) {
 }
 ```
 
-这类 one-shot 调度适合：
+单帧请求适合：
 
 - AI 低频分析
-- 偶发导出一帧做调试
-- 控制 1fps / 5fps / 10fps 的 CPU 回读开销
+- 按需保存单帧 YUV 数据
+- 控制 1fps / 5fps / 10fps 导出时的数据转换和内存开销
 
-如果业务更关心吞吐而不是兼容性，建议优先尝试 `YUVPixelFormat.NV12`。
+如果应用更关注数据处理效率，建议优先评估 `YUVPixelFormat.NV12`。
 
 ### 8.2 注销处理器
 
 ```java
+handle.close();
 boolean success = player.unregisterYuvProcessor(processor);
 ```
+
+使用 `registerYuvProcessorWithExportControl(...)` 时，应同时保留 processor 和 handle，
+关闭句柄后再注销 processor。播放器 `release()` 时会统一清理相关资源。
 
 ### 8.3 清空全部处理器
 
@@ -759,9 +814,9 @@ return YUVProcessResult.passthrough();
 
 支持范围：
 
-- 软件解码链路：支持
+- 软件解码：支持
 - 硬解 + `OPENGL_TEXTURE`：支持
-- 硬解 + `SURFACE_DIRECT`：不建议依赖
+- 硬解 + `SURFACE_DIRECT`：不支持，注册会返回 `false` / `null`
 
 #### `PROCESS_AND_RENDER`
 
@@ -788,9 +843,9 @@ return YUVProcessResult.renderProcessed(
 
 要求：
 
-- 输出 `ByteBuffer` 必须是 `DirectByteBuffer`
-- 当前可渲染输出格式为 `YUV420P / NV12 / NV21`
-- 该模式当前仅软件解码链路真正消费，硬解链路不会应用处理后的输出
+- 输出缓冲区必须由 `ByteBuffer.allocateDirect(...)` 创建
+- 支持的输出格式为 `YUV420P / NV12 / NV21`
+- 该模式仅支持软件解码；硬件解码不会使用处理后的数据替换显示画面
 
 #### `CUSTOM_RENDER_ONLY`
 
@@ -802,8 +857,8 @@ return YUVProcessResult.skipRender();
 
 支持范围：
 
-- 软件解码链路：支持
-- 硬解链路：不会关闭默认硬件渲染
+- 软件解码：支持
+- 硬件解码：不会关闭默认画面输出
 
 ### 8.5 异步处理器
 
@@ -825,7 +880,7 @@ IAsyncYUVProcessor asyncProcessor = new IAsyncYUVProcessor() {
 
     @Override
     public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
-        // 仅为满足接口实现保留；默认异步链路不会执行这里
+        // IAsyncYUVProcessor 仍要求实现此方法；异步处理时不会调用
         return YUVProcessResult.passthrough();
     }
 
@@ -848,21 +903,21 @@ player.registerYuvProcessor(asyncProcessor);
 
 说明：
 
-- 异步处理器默认只走 `processFrameAsync()` 链路，不再额外触发 `onProcessFrame()`
-- 由于接口继承关系，仍需实现 `onProcessFrame()`，但默认异步链路不会调用它
+- 异步处理器通过 `processFrameAsync()` 接收帧，不会额外触发 `onProcessFrame()`
+- 由于接口继承关系，仍需实现 `onProcessFrame()`，但异步处理时不会调用它
 - 如需统计异步提交次数，应在 `processFrameAsync()` 内计数，而不是依赖 `onProcessFrame()`
 - `processFrameAsync()` 在独立线程执行
-- 传入的 `frame` 为异步专用 owned snapshot，可安全跨线程持有
-- 可通过 `getSnapshotCopyMode()` 控制复制粒度，如仅复制亮度平面
-- 异步任务超时后会被标记为失败并从 Native 跟踪队列移除
-- 当前用于软件解码与硬解 OpenGL 观察分析链路，不直接影响硬件渲染结果
-- 如果没有 active export intent，native 不会再为这些处理器付出多余的 readback / YUV 构造成本
+- 传入的 `frame` 是独立帧副本，可以跨线程持有
+- 可通过 `getSnapshotCopyMode()` 控制复制范围，例如只复制亮度平面
+- 异步任务超时后会被标记为失败，后续结果不再生效
+- 软件解码和硬解 `OPENGL_TEXTURE` 均支持异步观察分析；异步处理结果不会替换硬件解码的显示画面
+- 没有有效的导出请求时，SDK 不会为处理器生成 YUV 帧数据
 
 补充：
 
-- 软件解码链路和硬解 OpenGL 链路都支持同一套导出意图控制
+- 软件解码和硬解 `OPENGL_TEXTURE` 均支持相同的导出控制方法
 - `disableExport()` / `requestNextFrameData()` / `enableFrameDataContinuous()` 并不只针对硬解
-- `setOutputFormat(...)` 也不只针对硬解；软件解码链路同样会按目标格式把 `YUVFrameInfo.format` 暴露给调用层
+- `setOutputFormat(...)` 同时适用于软件解码和硬解 `OPENGL_TEXTURE`；回调中的 `YUVFrameInfo.format` 表示实际输出格式
 
 ### 8.6 内置渲染控制
 
@@ -875,18 +930,18 @@ int count = player.getYuvProcessorCount();
 说明：
 
 - `setBuiltinRenderEnabled(false)` 主要用于软件解码下的 `CUSTOM_RENDER_ONLY`
-- 硬解模式下该设置不会关闭 MediaCodec 默认渲染
+- 硬件解码模式下，该设置不会关闭硬件解码器的默认画面输出
 
-### 8.7 调试页示例
+### 8.7 按需导出建议
 
-`HardwareGlRenderDebugActivity` 已接入 one-shot 导出控制：
+仅在需要时获取一帧 YUV 数据，可以减少持续导出带来的性能开销：
 
 - 平时 `disableExport()`
 - 注册后先 `setOutputFormat(YUVPixelFormat.NV12)`
-- 点击“保存YUV帧”时调用 `requestNextFrameData()`
-- native 只在下一帧承担 YUV 导出成本
+- 需要数据时调用 `requestNextFrameData()`
+- 完成一次回调后会自动恢复为不导出状态
 
-这类接入适合调试、离线验证和低频导出，不适合作为持续高频导出策略。
+这种方式适合按需保存、低频分析和离线处理。需要连续接收每一帧时，使用 `enableFrameDataContinuous()`。
 
 ### 8.8 `YUVFrameInfo` 常用字段
 
@@ -900,10 +955,12 @@ int count = player.getYuvProcessorCount();
 
 注意：
 
-- `yBuffer/uBuffer/vBuffer` 是 `DirectByteBuffer`
+- 请求完整帧数据时，`yBuffer/uBuffer/vBuffer` 为直接缓冲区
+- 只导出元数据时，`yBuffer/uBuffer/vBuffer` 可能为空，处理器不应读取这些字段
 - 这些 buffer 仅在回调期间有效
 - 如果需要长期持有，请复制数据或调用转换方法
-- 在线路 `HARDWARE + OPENGL_TEXTURE` 下，同步观察回调收到的格式默认统一为 `YUV420P`
+- 使用 `registerYuvProcessor(...)` 注册时，默认持续导出 `YUV420P`
+- 使用导出控制句柄时，输出格式由 `setOutputFormat(YUV420P/NV12/NV21)` 指定；多个句柄的格式要求不一致时统一输出 `YUV420P`
 
 ### 8.9 YUV 统计
 
@@ -940,9 +997,9 @@ player.resetYuvPerformanceStats();
 ## 九、画面变换
 
 > 注意：画面变换功能通常要求软件解码模式。
-> 即在创建播放器时使用 `decodeMode(StreamConfig.DecodeMode.SOFTWARE)`。
+> 即在创建播放器时使用 `video(VideoOptions.software(...))`。
 
-`VideoTransformManager` 仍然是独立扩展模块，但调用方式建议基于 `player.getStreamId()`。
+画面变换通过 `VideoTransformManager` 设置，并使用 `player.getStreamId()` 指定目标播放器：
 
 ### 9.1 旋转
 
@@ -1010,6 +1067,7 @@ PlayerStateSnapshot state = player.getState();
 - `getLastErrorCode()`
 - `getLastErrorMessage()`
 - `getCurrentUrl()`
+- `getLastMediaInfo()`
 - `getLastVideoInfo()`
 - `getVolume()`
 
@@ -1029,14 +1087,18 @@ int streamId = player.getStreamId();
 String stats = player.getStreamStats();
 ```
 
-### 10.4 全局静态方法
+播放器尚未创建完成或已经释放时，返回值可能为 `null`。
+
+### 10.4 进程级运行时方法
 
 ```java
-StreamPlayer.setLogLevel(level);
-StreamPlayer.enableLogging(true);
-StreamPlayer.onAppBackground();
-StreamPlayer.onAppForeground();
+StreamPlayerRuntime.setLogLevel(level);
+StreamPlayerRuntime.enableLogging(true);
+StreamPlayerRuntime.onAppBackground();
+StreamPlayerRuntime.onAppForeground();
 ```
+
+日志和应用前后台通知对进程内的全部播放器生效，应通过 `StreamPlayerRuntime` 设置。
 
 ---
 
@@ -1053,7 +1115,29 @@ int fps = videoInfo.fps;
 String codec = videoInfo.codec;
 ```
 
-### 11.2 `PlayerStateSnapshot`
+### 11.2 `MediaInfo` 与 `AudioInfo`
+
+`MediaInfo` 表示当前源实际包含的轨道，不等同于 `AudioOptions` 中“是否请求启用音频”的配置：
+
+```java
+player.setOnMediaInfoReady(mediaInfo -> {
+    if (mediaInfo.hasVideo && mediaInfo.videoInfo != null) {
+        VideoInfo video = mediaInfo.videoInfo;
+    }
+    if (mediaInfo.hasAudio && mediaInfo.audioInfo != null) {
+        AudioInfo audio = mediaInfo.audioInfo;
+    }
+});
+```
+
+常用字段：
+
+- `MediaInfo.hasVideo / hasAudio`
+- `MediaInfo.videoInfo / audioInfo`，对应轨道不存在时为 `null`
+- `MediaInfo.isVideoOnly() / isAudioOnly() / isAudioVideo()`
+- `AudioInfo.sampleRate / channels / codec`
+
+### 11.3 `PlayerStateSnapshot`
 
 说明：播放器当前状态快照，适合页面层直接驱动 UI。
 
@@ -1062,7 +1146,7 @@ String codec = videoInfo.codec;
 - `getStreamId()`
   当前流 ID。
 - `isCreated()`
-  底层流是否已创建。
+  播放会话是否已创建。
 - `isReleased()`
   播放器是否已释放。
 - `hasSurface()`
@@ -1074,19 +1158,21 @@ String codec = videoInfo.codec;
 - `isOperationPending()`
   当前是否有异步操作正在执行。
 - `getStreamStateCode()`
-  当前 native 状态码包装值。
+  当前播放状态。
 - `getLastErrorCode()`
   最近一次错误码。
 - `getLastErrorMessage()`
   最近一次错误信息。
 - `getCurrentUrl()`
   当前播放源 URL。
+- `getLastMediaInfo()`
+  最近一次完整媒体轨道信息，尚未收到时为 `null`。
 - `getLastVideoInfo()`
   最近一次拿到的视频信息。
 - `getVolume()`
-  当前播放器实例维护的音量值，范围 `0.0f ~ 1.0f`。
+  当前播放器实例缓存的音量值，范围 `0.0f ~ 1.0f`；不代表音频已经启用。
 
-### 11.3 `StreamConfig`
+### 11.4 `StreamConfig`
 
 说明：播放配置对象，只有在需要调参时才需要显式构造。
 
@@ -1094,50 +1180,22 @@ String codec = videoInfo.codec;
 
 - `getUrl()`
   播放地址。
-- `getDecodeMode()`
-  解码模式。
-- `getHardwareRenderMode()`
-  硬解渲染模式。
-- `getSoftwareRenderMode()`
-  软解渲染模式。
-- `isAudioEnabled()`
-  是否启用音频。
-- `getRtspOptions().getTransportProtocol()`
-  RTSP 传输协议。
-- `getRtspOptions().isEnableKeepAlive()`
-  RTSP Keep-Alive 是否开启。
-- `getRtspOptions().getKeepAliveInterval()`
-  RTSP Keep-Alive 间隔秒数。
-- `getBufferSize()`
-  缓冲区大小。
-- `getTimeoutMs()`
-  超时时间。
-- `isEnableFastSeek()`
-  是否启用 fastseek。
-- `isRenderlessMode()`
-  是否启用无渲染模式。
-- `isAnalysisOnly()`
-  是否启用纯分析模式。
 - `getLatencyMode()`
   延迟模式。
-- `getClockPolicy()`
-  主时钟策略。
-- `getAudioInitBufferMs()`
-  音频初始化缓冲。
-- `getRecoveryOptions().isEnabled()`
-  是否开启断流恢复。
-- `getRecoveryOptions().getMaxAttempts()`
-  最大恢复次数。
-- `getRecoveryOptions().getIntervalMs()`
-  恢复重试间隔。
-- `getRecoveryOptions().getNoPacketTimeoutMs()`
-  无包判定阈值。
-- `getRecoveryOptions().getConnectTimeoutMs()`
-  单次恢复连接超时。
+- `getVideoOptions()`
+  解码与渲染配置；可进一步读取 `getDecodeMode()`、对应渲染模式和软件解码线程数。
+- `getAudioOptions()`
+  音频开关、主时钟与初始化缓冲。
+- `getNetworkOptions()`
+  RTSP 传输、连接/读取超时、socket 缓冲、KeepAlive 与代理。
+- `getRecoveryOptions()`
+  断流恢复开关、最大连续尝试次数、间隔、无包阈值与恢复连接超时。
+- `isStartWithoutSurfaceAllowed()`
+  是否允许无 Surface 启动。
 
-### 11.4 `StreamStateCode`
+### 11.5 `StreamStateCode`
 
-说明：native 流状态码的 Java 枚举包装。
+说明：播放器状态枚举，可用于更新界面状态或记录播放流程。
 
 常见状态包括：
 
@@ -1146,15 +1204,20 @@ String codec = videoInfo.codec;
 - `CONNECTING`
 - `CONNECTED`
 - `PLAYING`
+- `PAUSED`
 - `RECOVERING`
 - `STOPPING`
 - `ERROR`
 - `DISCONNECTED`
+- `INITIALIZING`
+- `CONFIGURING`
+- `CONFIGURED`
 - `SURFACE_PENDING`
+- `UNKNOWN`
 
-### 11.5 `StreamErrorCode`
+### 11.6 `StreamErrorCode`
 
-说明：native 错误码的 Java 枚举包装。
+说明：播放器错误枚举，可用于分类处理播放失败原因。
 
 常见错误包括：
 
@@ -1169,7 +1232,7 @@ String codec = videoInfo.codec;
 - `CLEANUP_FAILED`
 - `UNKNOWN_ERROR`
 
-### 11.6 `FrameCaptureRequest`
+### 11.7 `FrameCaptureRequest`
 
 说明：截图请求参数。
 
@@ -1192,7 +1255,7 @@ String codec = videoInfo.codec;
 - `getImageFormat()`
   图片格式。
 
-### 11.7 `FrameCaptureResult`
+### 11.8 `FrameCaptureResult`
 
 说明：截图结果对象。
 
@@ -1217,7 +1280,7 @@ String codec = videoInfo.codec;
 - `getCaptureMode()`
   截图模式。
 
-### 11.8 `YUVFrameInfo`
+### 11.9 `YUVFrameInfo`
 
 说明：YUV 回调中的单帧信息，`ByteBuffer` 只在回调期间有效。
 
@@ -1249,7 +1312,7 @@ String codec = videoInfo.codec;
 - `convertTo(targetFormat)`
   转换为独立副本格式。
 
-### 11.9 `YUVConvertedFrame`
+### 11.10 `YUVConvertedFrame`
 
 说明：通过 `YUVFrameInfo.convertTo(...)` 或 `YUVConverter` 得到的独立副本，可安全在回调外持有。
 
@@ -1270,13 +1333,13 @@ String codec = videoInfo.codec;
 - `getYSize() / getUSize() / getVSize()`
 - `toPackedData()`
 
-### 11.10 `YUVProcessResult`
+### 11.11 `YUVProcessResult`
 
 说明：YUV 处理器返回结果，用来决定后续渲染行为。
 
 补充：
 
-- `RENDER_PROCESSED` 当前只在软件解码链路真正影响渲染
+- `RENDER_PROCESSED` 仅在软件解码模式下使用处理后的数据进行渲染
 - 显式描述符可声明处理后输出的尺寸、stride 与像素格式
 
 核心字段：
@@ -1304,7 +1367,7 @@ String codec = videoInfo.codec;
 - `renderProcessed(width, height, yStride, uvStride, format, y, u, v)`
 - `renderProcessedWithMetadata(width, height, yStride, uvStride, format, y, u, v, metadata)`
 
-### 11.11 `YUVPixelFormat`
+### 11.12 `YUVPixelFormat`
 
 说明：YUV 像素格式枚举。
 
@@ -1315,7 +1378,7 @@ String codec = videoInfo.codec;
 - `NV21`
 - `UNKNOWN`
 
-### 11.12 `YUVProcessMode`
+### 11.13 `YUVProcessMode`
 
 说明：YUV 处理模式枚举。
 
@@ -1327,10 +1390,10 @@ String codec = videoInfo.codec;
 
 补充：
 
-- `PROCESS_AND_RENDER` 与 `CUSTOM_RENDER_ONLY` 当前仅 software pipeline 生效
-- 硬解模式下不会触发对应的渲染控制
+- `PROCESS_AND_RENDER` 与 `CUSTOM_RENDER_ONLY` 仅支持软件解码
+- 硬件解码模式不会应用这两种模式的渲染控制
 
-### 11.13 `YuvPerformanceStats`
+### 11.14 `YuvPerformanceStats`
 
 说明：YUV 处理性能统计对象。
 
@@ -1351,7 +1414,7 @@ String codec = videoInfo.codec;
 - `jniTransientWrappersCreated`
 - `jniOwnedWrappersCreated`
 
-### 11.14 `YuvMemoryStats`
+### 11.15 `YuvMemoryStats`
 
 说明：YUV 处理内存统计对象。
 
@@ -1362,18 +1425,18 @@ String codec = videoInfo.codec;
 
 ---
 
-## 结论
+## 使用建议
 
-如果你只需要普通播放接入，记住这一条就够了：
+常规播放场景可直接使用：
 
 ```java
 StreamPlayer player = StreamPlayer.play(this, surfaceView, url);
 ```
 
-只有在以下场景再往下用扩展能力：
+按需使用以下扩展能力：
 
 - 需要调参时，使用 `StreamConfig.Builder`
-- 需要监听事件时，使用 `setOnError / setOnStateChanged / setOnPlaybackStarted / setOnPlaybackStopped`
+- 需要监听事件时，使用对应的 `setOnXxx(...)` 方法
 - 需要截图、录制、YUV、变换时，再调用对应扩展方法
 
-普通播放接入优先围绕 `StreamPlayer` 组织代码。
+播放器创建、控制和状态查询均通过 `StreamPlayer` 完成。
