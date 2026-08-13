@@ -194,6 +194,10 @@ rtpSource.pushPacket(rtpByteBuffer);
 StreamPlayer player = StreamPlayer.play(surfaceView, url);
 ```
 
+`StreamPlayer.play(String url)` 也有对应重载，但默认配置仍要求 Surface；无 Surface 分析或
+后台播放应使用 `StreamConfig` 显式配置 `allowStartWithoutSurface(true)`，再调用
+`playWithConfig(config)`。
+
 #### 带生命周期绑定
 
 ```java
@@ -222,6 +226,12 @@ StreamPlayer player = StreamPlayer.playWithConfig(owner, config);
 
 ```java
 StreamPlayer player = StreamPlayer.prepare(surfaceView, config);
+```
+
+无 Surface 创建：
+
+```java
+StreamPlayer player = StreamPlayer.prepare(config);
 ```
 
 或：
@@ -503,7 +513,7 @@ StreamConfig config = new StreamConfig.Builder(url)
 - `audio(AudioOptions)`：音频开关、初始化缓冲与主时钟策略。默认 `AudioOptions.disabled()`。
   - `AudioOptions.enabled()`：启用音频，默认初始化缓冲为 60ms
   - `AudioOptions.disabled()`：关闭音频，也是 `StreamConfig` 默认值
-  - `AudioOptions.builder()`：默认启用音频；可继续设置 `enabled(...)`、`clockPolicy(...)` 和 `initialBufferMs(...)`
+  - `AudioOptions.builder()`：默认启用音频、`clockPolicy=AUTO`、`initialBufferMs=60ms`；可继续设置 `enabled(...)`、`clockPolicy(...)` 和 `initialBufferMs(...)`
   - `AudioOptions.builder().clockPolicy(...)`：可选 `AUTO / AUDIO_MASTER / VIDEO_MASTER`
   - `initialBufferMs` 有效范围为 `20..1000`
 - `network(NetworkOptions)`：RTSP 传输、连接/读取超时、socket 缓冲、KeepAlive 和 HTTP(S) 代理。
@@ -512,7 +522,7 @@ StreamConfig config = new StreamConfig.Builder(url)
   - `connectTimeoutMs / readTimeoutMs` 默认均为 3000ms，有效范围为 `500..60000`
   - `socketBufferBytes` 默认 8192，有效范围为 `512..4194304`
   - `keepAliveIntervalMs` 默认 30000ms，有效范围为 `1000..300000`
-  - `proxy(url, username, password)`：设置 HTTP(S) 代理；不需要身份认证时，用户名和密码均传 `null`
+  - `proxy(url, username, password)`：设置 HTTP(S) 代理；不需要身份认证时，用户名和密码均传 `null`。用户名和密码必须同时存在或同时为空
   - 代理只接受 `http://`、`https://` 或不带协议的 `host:port`；账号和密码必须同时提供
 - `recovery(RecoveryOptions)`：断流恢复策略、最大尝试次数、重试间隔、无包阈值和单次恢复连接超时；使用 `RecoveryOptions.disabled()`、`limited(n)` 或 `infinite()` 明确选择策略。
 - `allowStartWithoutSurface(boolean)`：允许无 Surface 启动；支持软解或硬解 `CPU_FRAME_OPENGL`，不支持硬解 `SURFACE_DIRECT` / `OPENGL_TEXTURE`。
@@ -667,6 +677,11 @@ player.captureFrame(
 - `imageFormat(ImageFormat)`
   图片格式，支持 `JPEG / PNG`。
 
+默认值为：`targetWidth=0`、`targetHeight=0`（按源尺寸）、`quality=92`、`timeoutMs=1500ms`、
+`imageFormat=JPEG`、`returnBytes=true`、`returnBitmap=false`、`outputPath=null`。
+`targetWidth/targetHeight` 必须大于等于 `0`，`quality` 范围为 `1..100`，`timeoutMs` 范围为
+`100..15000ms`。`outputPath`、`returnBytes`、`returnBitmap` 至少要提供一个输出目标。
+
 ### 6.5 `FrameCaptureResult` 常用字段
 
 - `getWidth() / getHeight()`
@@ -681,6 +696,8 @@ player.captureFrame(
   图片字节数组。
 - `getBitmap()`
   返回的位图。
+- `hasBitmap()`
+  返回结果是否包含尚未回收的 `Bitmap`。
 - `getCaptureBackend()`
   截图后端，可能为 `OPENGL_FBO / SOFTWARE_CPU / PIXEL_COPY / UNKNOWN`。
 - `getCaptureMode()`
@@ -760,14 +777,16 @@ player.setOnRecordingStopped(() -> {
 > YUV 数据处理能力按视频模式分为以下几类：
 > 1. 软件解码：支持 `OBSERVE_ONLY / PROCESS_AND_RENDER / CUSTOM_RENDER_ONLY / IAsyncYUVProcessor`，并支持导出控制
 > 2. 硬解 `OPENGL_TEXTURE`：支持 `OBSERVE_ONLY / IAsyncYUVProcessor`，并支持导出控制
-> 3. 硬解 + Surface 直出：不提供 CPU 可访问的 YUV 数据
+> 3. 硬解 `CPU_FRAME_OPENGL`：提供 CPU 帧输出，可注册 YUV 处理器并使用导出控制；适合无 Surface 分析或需要硬解后 CPU/GPU 处理的场景
+> 4. 硬解 `SURFACE_DIRECT`：不提供 CPU 可访问的 YUV 数据
 >
 > 补充说明：
 > - `VideoOptions.hardware(OPENGL_TEXTURE)` 支持将画面转换为 CPU 可访问的 YUV 数据；默认格式为 `YUV420P`，导出控制句柄还可请求 `NV12 / NV21`
 > - 硬解 `OPENGL_TEXTURE` 的 YUV 回调会增加 GPU 到 CPU 的数据传输和像素格式转换开销
-> - 软件解码和硬解 `OPENGL_TEXTURE` 均支持导出控制；调用 `disableExport()` 后，处理器不再收到 YUV 导出数据
+> - 软件解码、硬解 `OPENGL_TEXTURE` 和硬解 `CPU_FRAME_OPENGL` 均支持导出控制；调用 `disableExport()` 后，处理器不再收到 YUV 导出数据
 > - `PROCESS_AND_RENDER` / `CUSTOM_RENDER_ONLY` 仅支持软件解码
 > - `IAsyncYUVProcessor` 支持软件解码；在 `VideoOptions.hardware(OPENGL_TEXTURE)` 下也可用于异步观察分析
+> - `VideoOptions.hardware(CPU_FRAME_OPENGL)` 可提供 CPU 帧回调；它不是 `SURFACE_DIRECT` 直出链路
 > - 硬解 `SURFACE_DIRECT` 不支持 YUV 处理回调
 
 ### 8.1 注册处理器
@@ -893,6 +912,7 @@ return YUVProcessResult.passthrough();
 
 - 软件解码：支持
 - 硬解 + `OPENGL_TEXTURE`：支持
+- 硬解 + `CPU_FRAME_OPENGL`：支持
 - 硬解 + `SURFACE_DIRECT`：不支持，注册会返回 `false` / `null`
 
 #### `PROCESS_AND_RENDER`
@@ -987,12 +1007,12 @@ player.registerYuvProcessor(asyncProcessor);
 - 传入的 `frame` 是独立帧副本，可以跨线程持有
 - 可通过 `getSnapshotCopyMode()` 控制复制范围，例如只复制亮度平面
 - 异步任务超时后会被标记为失败，后续结果不再生效
-- 软件解码和硬解 `OPENGL_TEXTURE` 均支持异步观察分析；异步处理结果不会替换硬件解码的显示画面
+- 软件解码、硬解 `OPENGL_TEXTURE` 和硬解 `CPU_FRAME_OPENGL` 均支持异步观察分析；异步处理结果不会替换硬件解码的显示画面
 - 没有有效的导出请求时，SDK 不会为处理器生成 YUV 帧数据
 
 补充：
 
-- 软件解码和硬解 `OPENGL_TEXTURE` 均支持相同的导出控制方法
+- 软件解码、硬解 `OPENGL_TEXTURE` 和硬解 `CPU_FRAME_OPENGL` 均支持相同的导出控制方法
 - `disableExport()` / `requestNextFrameData()` / `enableFrameDataContinuous()` 并不只针对硬解
 - `setOutputFormat(...)` 同时适用于软件解码和硬解 `OPENGL_TEXTURE`；回调中的 `YUVFrameInfo.format` 表示实际输出格式
 
@@ -1032,10 +1052,9 @@ int count = player.getYuvProcessorCount();
 
 注意：
 
-- 请求完整帧数据时，`yBuffer/uBuffer/vBuffer` 为直接缓冲区
-- 只导出元数据时，`yBuffer/uBuffer/vBuffer` 可能为空，处理器不应读取这些字段
-- 这些 buffer 仅在回调期间有效
-- 如果需要长期持有，请复制数据或调用转换方法
+- 请求完整帧数据时，`yBuffer/uBuffer/vBuffer` 为直接缓冲区；只导出元数据时这些字段可能为空，处理器不应读取
+- 同步 `IYUVFrameProcessor` 的 buffer 仅在 `onProcessFrame()` 回调期间有效；需要长期持有时请复制数据或调用 `convertTo(...)`
+- 异步 `IAsyncYUVProcessor` 收到的是异步专用快照，可跨线程持有，但仍应遵守 `YUVSnapshotCopyMode` 对复制范围的约束
 - 使用 `registerYuvProcessor(...)` 注册时，默认持续导出 `YUV420P`
 - 使用导出控制句柄时，输出格式由 `setOutputFormat(YUV420P/NV12/NV21)` 指定；多个句柄的格式要求不一致时统一输出 `YUV420P`
 
@@ -1120,6 +1139,23 @@ VideoTransformManager.setZoom(player.getStreamId(), 2.0f, 0.5f, 0.5f);
 ```java
 VideoTransformManager.resetTransform(player.getStreamId());
 ```
+
+### 9.6 OSD 与便捷切换
+
+```java
+VideoTransformManager.setChannelName(player.getStreamId(), "一楼大厅");
+VideoTransformManager.setShowTimestamp(player.getStreamId(), true);
+VideoTransformManager.setShowRecordingIndicator(player.getStreamId(), true);
+VideoTransformManager.setAlarmBlink(player.getStreamId(), false);
+
+VideoTransformManager.Rotation rotation =
+        VideoTransformManager.rotateNext(player.getStreamId());
+boolean mirrored = VideoTransformManager.toggleMirror(player.getStreamId());
+boolean flipped = VideoTransformManager.toggleFlip(player.getStreamId());
+```
+
+`setZoom(...)` 会将放大倍数限制在 `0.5..8.0`，中心点限制在 `0.0..1.0`；旋转角度通过
+`setRotationDegrees(...)` 按区间映射到 `0/90/180/270`，不是任意角度旋转。
 
 ---
 
@@ -1312,8 +1348,9 @@ player.setOnMediaInfoReady(mediaInfo -> {
 - `successCount`：恢复成功累计次数。
 - `lastErrorCode`：最近恢复错误码。
 - `nextBackoffMs`：下一次恢复等待时间。
-- `isStartWithoutSurfaceAllowed()`
-  是否允许无 Surface 启动。
+
+`StreamConfig.isStartWithoutSurfaceAllowed()` 属于 `StreamConfig`，表示配置是否允许无
+Surface 启动；它不是 `RecoveryStats` 的字段。
 
 ### 11.5 `StreamStateCode`
 
@@ -1341,18 +1378,23 @@ player.setOnMediaInfoReady(mediaInfo -> {
 
 说明：播放器错误枚举，可用于分类处理播放失败原因。
 
-常见错误包括：
+完整错误枚举包括：
 
-- `INVALID_STATE`
-- `NETWORK_TIMEOUT`
-- `NETWORK_ERROR`
-- `RENDER_ERROR`
-- `CONNECTION_FAILED`
-- `RECONNECTION_FAILED`
-- `STREAM_INFO_FAILED`
-- `DECODE_FAILED`
-- `CLEANUP_FAILED`
-- `UNKNOWN_ERROR`
+- `OK`
+- `INVALID_ARGUMENT`、`INVALID_PARAMETER`、`INVALID_STATE`
+- `NETWORK_TIMEOUT`、`NETWORK_ERROR`、`CONNECTION_FAILED`、`RECONNECTION_FAILED`
+- `STREAM_NOT_FOUND`、`STREAM_INFO_FAILED`、`NO_DATA_AVAILABLE`、`BUFFER_TIMEOUT`
+- `DECODE_ERROR`、`DECODE_FAILED`、`RENDER_ERROR`
+- `RESOURCE_ALLOCATION_FAILED`、`MEMORY_ALLOCATION_FAILED`
+- `INITIALIZATION_ERROR`、`CONFIGURATION_FAILED`、`OPERATION_CANCELLED`、`OPERATION_FAILED`
+- `CLEANUP_ERROR`、`CLEANUP_FAILED`、`NOT_INITIALIZED`
+- `LICENSE_FILE_MISSING`、`LICENSE_INVALID`、`LICENSE_EXPIRED`、`LICENSE_APP_MISMATCH`
+- `LICENSE_STREAM_LIMIT`、`LICENSE_YUV_NOT_ALLOWED`、`LICENSE_CHECK_FAILED`
+- `UNKNOWN_ERROR`、`UNKNOWN`
+
+可用 `getValue()` 获取 native 数值，`fromValue(int)` 将未知数值映射为 `UNKNOWN`；网络类、
+终态类和许可证类错误还可分别通过 `isNetworkRelated()`、`isTerminalLike()`、
+`isLicenseRelated()` 判断。
 
 ### 11.7 `FrameCaptureRequest`
 
@@ -1404,7 +1446,8 @@ player.setOnMediaInfoReady(mediaInfo -> {
 
 ### 11.9 `YUVFrameInfo`
 
-说明：YUV 回调中的单帧信息，`ByteBuffer` 只在回调期间有效。
+说明：同步 YUV 回调中的单帧信息，`ByteBuffer` 只在 `onProcessFrame()` 调用期间有效；异步处理器
+收到的是独立快照，可跨线程持有。
 
 常用字段：
 
@@ -1544,6 +1587,71 @@ player.setOnMediaInfoReady(mediaInfo -> {
 
 - `bufferPoolSize`
 - `totalMemory`
+
+### 11.16 `RtpPushConfig` 与 `RtpPushSource`
+
+`RtpPushConfig.h264()` / `h265()` 创建 RTP 视频输入配置。默认值为：
+`payloadType=96`、`clockRate=90000`、`formatParameters=""`、`maxPacketBytes=65507`。
+`payloadType` 范围为 `0..127`，`clockRate` 范围为 `1..1000000`，`maxPacketBytes` 范围为
+`12..65507`。`formatParameters` 必须是单行可打印 ASCII 文本，例如
+`packetization-mode=1;sprop-parameter-sets=...`。
+
+`RtpPushSource.open(config)` 创建本机回环 RTP 输入，调用方必须提交完整 RTP datagram（含
+RTP 头），不能只提交 NAL payload。常用方法：
+
+- `getInputUrl()`：返回带内嵌 SDP 的输入地址，用于 `new StreamConfig.Builder(...)`
+- `newStreamConfigBuilder()`：直接创建可继续配置的 `StreamConfig.Builder`
+- `awaitReceiverReady(player, timeoutMs)`：等待 FFmpeg 打开 RTP 输入，超时范围为 `0..30000ms`
+- `pushPacket(byte[])`、`pushPacket(byte[], offset, length)`、`pushPacket(ByteBuffer)`：提交 RTP 包
+- `isReceiverReady(player)`、`isClosed()`、`getLocalRtpPort()`、`getConfig()`、`close()`
+
+`pushPacket(ByteBuffer)` 使用 `position..limit` 范围，且不会改变调用方 buffer 的 position。
+`awaitReceiverReady(...)` 应在工作线程调用，并可能抛出 `InterruptedException`；`close()` 可重复调用，
+播放器释放后应关闭 `RtpPushSource`。
+
+### 11.17 YUV 导出控制类型
+
+`YuvExportControlHandle` 的导出状态由以下方法控制：
+
+- `disableExport()`
+- `enableMetadataContinuous()` / `enableFrameDataContinuous()`
+- `requestNextMetadata()` / `requestNextFrameData()`（one-shot，交付后自动回到禁用）
+- `setOutputFormat(YUVPixelFormat)`：支持 `YUV420P`、`NV12`、`NV21`，不接受 `UNKNOWN`
+- `isClosed()`、`getHandleId()`、`close()`
+
+`YuvExportMode` 是 SDK 内部意图枚举，通常不需要应用直接使用。`YUVSnapshotCopyMode` 可
+返回 `FULL_FRAME` 或 `LUMA_ONLY`；`DOWNSCALED` 当前为预留值。
+
+### 11.18 `AudioInfo`、`VideoOptions` 与 `RecoveryOptions`
+
+`AudioInfo` 字段为 `sampleRate`、`channels`、`codec`。`VideoOptions` 可通过
+`getDecodeMode()`、`getHardwareRenderMode()`、`getSoftwareRenderMode()` 和
+`getSoftwareDecodeThreads()` 查询实际配置。
+
+`RecoveryOptions` 的 `Mode` 为 `DISABLED`、`LIMITED`、`INFINITE`；`maxAttempts(-1)` 表示
+无限恢复，`1..20` 表示有限恢复。`builder()` 默认是 `INFINITE`，并非禁用恢复。
+
+### 11.19 YUV 插件（可选扩展）
+
+需要统一管理可复用 YUV 处理器时，可实现 `YUVPlugin` 并注册到进程级
+`YUVPluginManager.getInstance()`：
+
+```java
+YUVPluginManager plugins = YUVPluginManager.getInstance();
+plugins.registerPlugin(myPlugin);
+List<YUVPlugin> nv12Plugins = plugins.getPluginsForFormat(YUVPixelFormat.NV12);
+```
+
+插件必须提供唯一 `getPluginId()`、`getVersion()`、`getConfig()`、`supportsFormat(...)` 和
+`createProcessor()`。`YUVPluginConfig.Builder` 的默认值为：空名称、空描述、优先级 `100`、
+`enabled=true`。插件管理器提供注册、注销、按格式查询、数量查询和 `clearAll()`。
+
+### 11.20 公开枚举的数值转换
+
+`StreamConfig.TransportProtocol`、`DecodeMode`、`HardwareRenderMode`、`SoftwareRenderMode`、
+`LatencyMode`、`ClockPolicy`、`YUVPixelFormat`、`StreamStateCode` 和 `StreamErrorCode` 均提供
+`getValue()`；这些类型均提供 `fromValue(int)`。未知数值会回退到各自定义的安全默认值（状态/错误为
+`UNKNOWN`）。
 
 ---
 
