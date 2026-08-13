@@ -1,5 +1,4 @@
-# Android API 参考文档 更新时间2026-08-07
-
+# Android API 参考文档 更新时间2026-08-13
 
 本文档介绍 FFmpegStreamPlayer SDK 面向 Android 应用提供的公开 API，包括播放器生命周期、播放配置、事件回调、截图、录制和 YUV 数据处理能力。
 
@@ -109,6 +108,79 @@ StreamPlayer player = StreamPlayer.prepare(this, surfaceView, config)
 
 player.play();
 ```
+
+### 2.7 RTP 网络流与 RTP 字节注入
+
+静态 RTP Payload Type（例如 RTP/MPEG-TS 的 PT=33）可以直接作为普通地址播放：
+
+```java
+StreamPlayer player = StreamPlayer.play(surfaceView, "rtp://0.0.0.0:5004");
+```
+
+H.264/H.265 通常使用动态 Payload Type（例如 PT=96），必须由 SDP 描述编码格式。
+本地 `.sdp` 文件和内嵌 SDP 均由播放器支持。
+
+如果 RTP 包来自串口、WebSocket 或厂商 SDK，可以使用 `RtpPushSource` 直接提交完整 RTP
+datagram（包含 RTP 头，不是单独的 NAL payload）：
+
+```java
+// 建议作为页面字段持有，并在播放器释放后 close。
+RtpPushSource rtpSource = RtpPushSource.open(
+        RtpPushConfig.h264()
+                .payloadType(96)
+                // 可选；也可以由 RTP 码流周期性携带 SPS/PPS。
+                .formatParameters("packetization-mode=1")
+                .build());
+
+StreamConfig config = rtpSource.newStreamConfigBuilder()
+        .latencyMode(StreamConfig.LatencyMode.ULTRA_LOW_LATENCY)
+        .audio(AudioOptions.disabled())
+        .build();
+
+StreamPlayer player = StreamPlayer.playWithConfig(this, surfaceView, config);
+
+// 在工作线程等待；就绪后再启动上游回调。
+rtpExecutor.execute(() -> {
+    try {
+        if (rtpSource.awaitReceiverReady(player, 3_000)) {
+            startVendorRtpCallbacks();
+        } else {
+            Log.e(TAG, "RTP 接收端启动超时");
+        }
+    } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+    }
+});
+
+// 每次回调提交一个完整 UDP/RTP 包。
+void onRtpPacket(byte[] packet) {
+    try {
+        rtpSource.pushPacket(packet);
+    } catch (IOException error) {
+        Log.e(TAG, "提交 RTP 包失败", error);
+    }
+}
+
+// 页面销毁时：
+player.release();
+rtpSource.close();
+```
+
+也可以提交 `ByteBuffer`；调用不会改变原 buffer 的 `position`：
+
+```java
+rtpSource.pushPacket(rtpByteBuffer);
+```
+
+`StreamPlayer.isInputReady()` 可用于非阻塞查询；
+`RtpPushSource.awaitReceiverReady(player, timeoutMs)` 则适合在工作线程协调启动。
+就绪状态由 Native 在 `avformat_open_input()` 成功后发布，不会通过抢占端口来探测。
+
+`RtpPushSource` 内部使用仅限本机的 `127.0.0.1` UDP 通道，把字节交给 FFmpeg 的 RTP/SDP
+解复用器。因此 RTP 解包、FU-A/FU 分片重组、STAP/AP 聚合包、时间戳和参数集处理与普通
+网络 RTP 完全共用一条链路，数据不会离开设备。即使已经等待就绪，发送端仍应遵循普通 RTP
+直播规则，周期性发送参数集和关键帧。乱序缓冲强度取决于延迟模式；
+`ULTRA_LOW_LATENCY` 为追求最低延迟，基本关闭 RTP 重排队列。
 
 ---
 
@@ -407,7 +479,6 @@ StreamConfig config = new StreamConfig.Builder(url)
                 .keepAliveIntervalMs(30000)
                 .build())
         .recovery(RecoveryOptions.builder()
-                .enabled(true)
                 .maxAttempts(3)
                 .retryIntervalMs(300)
                 .noPacketTimeoutMs(1500)
@@ -443,7 +514,7 @@ StreamConfig config = new StreamConfig.Builder(url)
   - `keepAliveIntervalMs` 默认 30000ms，有效范围为 `1000..300000`
   - `proxy(url, username, password)`：设置 HTTP(S) 代理；不需要身份认证时，用户名和密码均传 `null`
   - 代理只接受 `http://`、`https://` 或不带协议的 `host:port`；账号和密码必须同时提供
-- `recovery(RecoveryOptions)`：断流恢复开关、连续最大尝试次数、重试间隔、无包阈值和单次恢复连接超时；可通过 `RecoveryOptions.disabled()` 关闭自动恢复。
+- `recovery(RecoveryOptions)`：断流恢复策略、最大尝试次数、重试间隔、无包阈值和单次恢复连接超时；使用 `RecoveryOptions.disabled()`、`limited(n)` 或 `infinite()` 明确选择策略。
 - `allowStartWithoutSurface(boolean)`：允许无 Surface 启动；支持软解或硬解 `CPU_FRAME_OPENGL`，不支持硬解 `SURFACE_DIRECT` / `OPENGL_TEXTURE`。
 
 补充说明：
@@ -500,10 +571,16 @@ player.detachSurface();              // 回到纯分析模式
 
 ### 5.4 断流恢复相关参数
 
-- `RecoveryOptions.builder().enabled(boolean)`
-  是否启用 SDK 自动断流恢复。通常建议保持开启。
+- `RecoveryOptions.disabled()`
+  禁用自动断流恢复。发生断流后直接进入错误状态，由业务决定是否重新播放。
+- `RecoveryOptions.limited(int maxAttempts)`
+  有限恢复策略，`maxAttempts` 表示一次恢复事务中实际执行的最大恢复尝试次数。
+- `RecoveryOptions.infinite()`
+  无限守护策略。对网络超时、EOF、无包和短暂播放停滞持续恢复，直到 `stop()` 或 `release()`。
+- `RecoveryOptions.builder().mode(RecoveryOptions.Mode)`
+  可选 `DISABLED`、`LIMITED`、`INFINITE`。使用 `maxAttempts(n)` 时会自动切换为 `LIMITED`，使用 `maxAttempts(-1)` 时切换为 `INFINITE`。
 - `maxAttempts(int)`
-  最大连续恢复尝试次数；恢复成功后重新计数。
+  `1..20` 表示有限尝试次数；`-1` 表示无限守护。
 - `retryIntervalMs(int)`
   两次恢复之间的等待时间。
 - `noPacketTimeoutMs(int)`
@@ -513,15 +590,15 @@ player.detachSurface();              // 回到纯分析模式
 
 默认值：
 
-- `enabled=true`
-- `maxAttempts=3`
+- `mode=INFINITE`
+- `maxAttempts=-1`
 - `retryIntervalMs=300`
 - `noPacketTimeoutMs=1500`
 - `connectTimeoutMs=3000`
 
 参数边界：
 
-- `maxAttempts`：`1..20`
+- `maxAttempts`：`-1` 或 `1..20`
 - `retryIntervalMs`：`50..10000`
 - `noPacketTimeoutMs`：`200..30000`
 - `connectTimeoutMs`：`500..30000`，并且不能小于 `noPacketTimeoutMs`
@@ -1089,6 +1166,40 @@ String stats = player.getStreamStats();
 
 播放器尚未创建完成或已经释放时，返回值可能为 `null`。
 
+JSON 中的 `recovery` 对象包含恢复运行时信息：
+
+```json
+{
+  "recovery": {
+    "attempt_count": 2,
+    "success_count": 4,
+    "last_error_code": 5,
+    "next_backoff_ms": 1200
+  }
+}
+```
+
+推荐使用强类型接口读取恢复统计：
+
+```java
+RecoveryStats recovery = player.getRecoveryStats();
+if (recovery != null) {
+    Log.d(TAG, "恢复次数=" + recovery.attemptCount
+            + ", 成功次数=" + recovery.successCount
+            + ", 最近错误=" + recovery.lastErrorCode
+            + ", 下次退避=" + recovery.nextBackoffMs + "ms");
+}
+```
+
+`RecoveryStats` 字段说明：
+
+- `attemptCount`：当前恢复事务已执行的实际尝试次数。
+- `successCount`：当前播放会话累计恢复成功次数。
+- `lastErrorCode`：最近一次恢复错误对应的 native `ErrorCode` 数值。
+- `nextBackoffMs`：下一次恢复前的等待时间；不在退避等待时为 `0`。
+
+明确不可恢复的错误不会进入无限重试，包括鉴权失败（HTTP 401/403）、参数错误、流不存在、格式/编码不支持和资源分配失败。
+
 ### 10.4 进程级运行时方法
 
 ```java
@@ -1189,7 +1300,18 @@ player.setOnMediaInfoReady(mediaInfo -> {
 - `getNetworkOptions()`
   RTSP 传输、连接/读取超时、socket 缓冲、KeepAlive 与代理。
 - `getRecoveryOptions()`
-  断流恢复开关、最大连续尝试次数、间隔、无包阈值与恢复连接超时。
+  断流恢复模式、最大连续尝试次数、间隔、无包阈值与恢复连接超时。
+
+### 11.4.1 `RecoveryStats`
+
+说明：当前播放会话的自动恢复运行时快照。通过 `StreamPlayer.getRecoveryStats()` 获取；播放器尚未创建或已经释放时返回 `null`。
+
+字段：
+
+- `attemptCount`：当前恢复事务实际执行的尝试次数。
+- `successCount`：恢复成功累计次数。
+- `lastErrorCode`：最近恢复错误码。
+- `nextBackoffMs`：下一次恢复等待时间。
 - `isStartWithoutSurfaceAllowed()`
   是否允许无 Surface 启动。
 
