@@ -1,6 +1,6 @@
-# Android API 参考文档 更新时间2026-08-13
+# Android API 参考文档 更新时间2026-08-20
 
-本文档介绍 FFmpegStreamPlayer SDK 面向 Android 应用提供的公开 API，包括播放器生命周期、播放配置、事件回调、截图、录制和 YUV 数据处理能力。
+本文档介绍 FFmpegStreamPlayer SDK 面向 Android 应用提供的公开 API，包括播放器生命周期、播放配置、事件回调、截图、录制、YUV 数据处理和 RGB 模型输入预处理能力。
 
 ---
 
@@ -14,6 +14,7 @@
 - [六、截图功能](#六截图功能)
 - [七、录制功能](#七录制功能)
 - [八、YUV 数据处理](#八yuv-数据处理)
+  - [RGB 预处理（模型输入）](#rgb-预处理模型输入)
 - [九、画面变换](#九画面变换)
 - [十、状态与统计](#十状态与统计)
 - [十一、数据模型](#十一数据模型)
@@ -1088,6 +1089,134 @@ player.resetYuvPerformanceStats();
 - `bufferPoolSize`
 - `totalMemory`
 
+### RGB 预处理（模型输入）
+
+RGB 预处理用于把视频帧转换为模型通常需要的 `RGB888` 或 `BGR888` 输入，并完成尺寸变换、
+letterbox 和 padding。Tensor layout、dtype、归一化、量化和模型推理不属于 SDK 的 RGB
+预处理范围，应由模型适配器自行处理。
+
+#### 注册 RGB 处理器
+
+每个流最多注册一个 RGB 处理器。生产代码推荐使用带生命周期句柄的接口：
+
+RGB 预处理与 YUV 数据导出共用同一授权能力。调用注册接口前，SDK 会执行授权检查；未授权
+时注册失败（`registerRgbProcessor(...)` 返回 `false`，
+`registerRgbProcessorHandle(...)` 返回 `null`），同时记录与 YUV 导出相同的授权错误。播放、
+预览和不读取帧数据的普通渲染不受该 RGB/YUV 数据授权门禁影响。
+
+```java
+RgbPreprocessConfig config = RgbPreprocessConfig.builder()
+        .size(640, 640)
+        .resizeMode(RgbPreprocessConfig.ResizeMode.LETTERBOX)
+        .padding(114, 114, 114)
+        .outputFormat(RgbPreprocessConfig.PixelFormat.RGB888)
+        .outputOrder(RgbPreprocessConfig.PixelOrder.RGB)
+        .mode(RgbPreprocessConfig.Mode.GPU)
+        .processMode(RgbPreprocessConfig.ProcessMode.SYNC)
+        .build();
+
+RgbRegistrationHandle rgbHandle = player.registerRgbProcessorHandle(
+        config,
+        frame -> {
+            // frame.data 是 RGB888 DirectByteBuffer，只在本次回调期间有效。
+            ByteBuffer modelInput = frame.data.duplicate();
+            runModel(modelInput, frame.width, frame.height, frame.stride);
+        });
+
+if (rgbHandle == null) {
+    throw new IllegalStateException("RGB processor registration failed");
+}
+
+// 播放器或模型不再使用 RGB 时：
+rgbHandle.close();
+```
+
+也可以使用 `registerRgbProcessor(config, processor)`，但应用必须自行调用
+`unregisterRgbProcessor(processor)`。注销时已经开始执行的同步/GPU 回调会自然返回，不能依赖
+注销立即中断回调。
+
+#### 解码路径与 RGB 后端
+
+| 解码/渲染模式 | `Mode.CPU` | `Mode.GPU` | 说明 |
+| --- | --- | --- | --- |
+| 软件解码 | 支持 | 不支持 | CPU 路径使用可读的 YUV/AVFrame |
+| 硬解 `CPU_FRAME_OPENGL` | 支持 | 不支持 | 硬解帧先进入 CPU 可读帧路径 |
+| 硬解 `OPENGL_TEXTURE` | 不支持 | 支持 | 在渲染线程中使用外部纹理、FBO 和 GPU shader |
+| 硬解 `SURFACE_DIRECT` | 不支持 | 不支持 | 没有 SDK 可读的帧输入 |
+
+`StreamPlayer.registerRgbProcessor(...)` 会在注册时检查上述组合；不支持的组合返回
+`false`，`registerRgbProcessorHandle(...)` 返回 `null`。硬解 `OPENGL_TEXTURE` 必须使用
+`Mode.GPU`，不能隐式回退到 CPU RGB。
+
+#### 配置项
+
+- `size(width, height)`：目标输出尺寸，宽高必须为正数；默认 `640x640`
+- `resizeMode(STRETCH)`：拉伸到目标尺寸
+- `resizeMode(LETTERBOX)`：保持宽高比，在 `padding(...)` 指定的颜色上加边框
+- `outputFormat(RGB888/BGR888)`：每像素 3 字节；必须与 `outputOrder(RGB/BGR)` 匹配
+- `padding(r, g, b)`：letterbox 填充颜色，范围为 `0..255`
+- `mode(CPU/GPU)`：选择预处理后端，具体可用后端由解码模式决定
+- `processMode(SYNC/ASYNC)`：CPU 路径的回调交付方式；GPU 路径已经在渲染线程完成 shader
+  和 readback，`ASYNC` 只影响结果交付，不会把 GPU 计算迁移到 CPU worker
+- `outputStrideAlignment(...)`：CPU 路径可按需要设置；GPU RGB 当前要求为 `1`，否则
+  `build()` 会抛出 `IllegalArgumentException`
+- `queueCapacity(1..8)` 与 `dropPolicy(...)`：仅对 CPU `ASYNC` 结果队列生效
+- `explicitStaging(...)`：控制 CPU 路径是否允许显式 staging；不改变 GPU shader 的执行位置
+
+#### 回调数据与生命周期
+
+`RgbFrameInfo` 常用字段包括：
+
+- `width / height`：RGB 输出尺寸
+- `stride`：每行字节数；RGB888/BGR888 且 alignment 为 1 时通常为 `width * 3`
+- `size`：有效 RGB 字节数
+- `formatValue`：`0=RGB888`、`1=BGR888`
+- `orderValue`：`0=RGB`、`1=BGR`
+- `scale / resizedWidth / resizedHeight / padLeft / padTop`：letterbox 的缩放和边框信息
+- `pts / frameIndex`：源帧时间戳和序号
+- `data`：瞬时 DirectByteBuffer
+
+`data` 只在 `onProcessFrame()` 回调期间有效。模型需要异步持有数据时，应在回调内复制到
+自己的 buffer；不能把 `ByteBuffer` 或底层 native 内存保存到回调之外。`copyData()` 可用于
+生成 `byte[]`，但会产生一次额外复制。
+
+#### GPU RGB 的设备兼容与安全回退
+
+硬解 `OPENGL_TEXTURE + Mode.GPU` 依赖 EGL OpenGL ES 3、外部纹理扩展、shader 编译/link、
+FBO 和 GPU readback。SDK 会在渲染线程创建 RGB shader program，并在真正调用
+`glUniform*()` 前确认 program 和 uniform location 有效。
+
+某些设备或驱动可能不支持该 GPU RGB 能力。此时 SDK 会禁用 RGB GPU 预处理并保留主预览
+链路，不会把 `glUniform*()` 调用发送到未绑定的 program，也不会因为该可选功能导致播放器
+崩溃。应用应通过注册结果、RGB 回调数量和性能统计判断 RGB 是否实际可用；如果业务必须拿到
+RGB 数据，应在能力探测失败时选择软件解码或硬解 `CPU_FRAME_OPENGL`，再注册 `Mode.CPU`。
+
+GPU RGB 预处理使用单个受控的 FBO/PBO/fence readback 槽位。当前 GPU readback 尚未完成时，
+新帧可能被丢弃，以避免隐式 GPU 同步；这属于低延迟设计，不代表播放器主画面丢帧。
+
+#### RGB 性能统计
+
+```java
+RgbPerformanceStats stats = player.getRgbPerformanceStats();
+Log.i(TAG, "RGB submitted=" + stats.submitted
+        + ", completed=" + stats.completed
+        + ", failed=" + stats.failed
+        + ", dropped=" + stats.dropped
+        + ", outputBytes=" + stats.outputBytes);
+```
+
+统计字段：
+
+- `submitted / completed / failed`：提交、成功交付和失败的帧数
+- `backendUnavailable`：CPU 处理路径因后端不可用而拒绝处理的次数
+- `dropped`：CPU 异步队列溢出丢弃的任务数；GPU readback 槽位丢帧不一定计入此字段
+- `queueDepth`：当前 CPU 异步队列深度
+- `conversionTimeUs`：CPU `libswscale` 转换累计耗时；GPU shader 时间不计入此字段
+- `outputBytes`：已交付的 RGB 字节数
+
+处理器注销后，`getRgbPerformanceStats()` 返回全零快照；需要长期观察时应在句柄关闭前读取
+并保存统计结果。
+
 ---
 
 ## 九、画面变换
@@ -1389,7 +1518,7 @@ Surface 启动；它不是 `RecoveryStats` 的字段。
 - `INITIALIZATION_ERROR`、`CONFIGURATION_FAILED`、`OPERATION_CANCELLED`、`OPERATION_FAILED`
 - `CLEANUP_ERROR`、`CLEANUP_FAILED`、`NOT_INITIALIZED`
 - `LICENSE_FILE_MISSING`、`LICENSE_INVALID`、`LICENSE_EXPIRED`、`LICENSE_APP_MISMATCH`
-- `LICENSE_STREAM_LIMIT`、`LICENSE_YUV_NOT_ALLOWED`、`LICENSE_CHECK_FAILED`
+- `LICENSE_STREAM_LIMIT`、`LICENSE_YUV_NOT_ALLOWED`（YUV 导出和 RGB 预处理共用）、`LICENSE_CHECK_FAILED`
 - `UNKNOWN_ERROR`、`UNKNOWN`
 
 可用 `getValue()` 获取 native 数值，`fromValue(int)` 将未知数值映射为 `UNKNOWN`；网络类、
