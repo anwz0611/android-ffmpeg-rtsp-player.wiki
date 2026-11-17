@@ -1,5 +1,7 @@
 # Android API 参考文档 更新时间2026-08-20
 
+# Android API 参考文档
+
 本文档介绍 FFmpegStreamPlayer SDK 面向 Android 应用提供的公开 API，包括播放器生命周期、播放配置、事件回调、截图、录制、YUV 数据处理和 RGB 模型输入预处理能力。
 
 ---
@@ -14,7 +16,7 @@
 - [六、截图功能](#六截图功能)
 - [七、录制功能](#七录制功能)
 - [八、YUV 数据处理](#八yuv-数据处理)
-  - [RGB 预处理（模型输入）](#rgb-预处理模型输入)
+- [RGB 预处理（模型输入）](#rgb-预处理模型输入)
 - [九、画面变换](#九画面变换)
 - [十、状态与统计](#十状态与统计)
 - [十一、数据模型](#十一数据模型)
@@ -51,7 +53,27 @@ dependencies {
 }
 ```
 
-### 2.2 添加权限
+### 2.2 Release 混淆接入
+
+AAR 内附 `consumer-rules.pro`，宿主开启 R8 时会自动合并，保护 JNI 入口、Native 按名称访问的类/字段/构造函数，以及公开 API。无需再添加整个 SDK 包的 `-keep class ...** { *; }`。
+
+```kotlin
+android {
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+}
+```
+
+这是宿主开启混淆的配置示例；是否启用由宿主决定。SDK 的 `proguard-rules.pro` 用于库自身 Release 构建，`consumer-rules.pro` 用于宿主再次混淆，两者均保留主动取帧的 Source、lease 和统计模型。应用自己使用反射的业务类型仍需配置对应规则。
+
+### 2.3 添加权限
 
 在 `AndroidManifest.xml` 中添加：
 
@@ -63,7 +85,7 @@ dependencies {
 `WRITE_EXTERNAL_STORAGE`；如果要写入系统相册或公共媒体目录，应使用 MediaStore。
 仅面向 Android 9（API 28）及以下并直接写公共外部存储时，才需要按旧版存储规则申请写权限。
 
-### 2.3 最短播放示例
+### 2.4 最短播放示例
 
 ```java
 StreamPlayer player = StreamPlayer.play(surfaceView, "rtsp://your-server/stream")
@@ -73,7 +95,7 @@ StreamPlayer player = StreamPlayer.play(surfaceView, "rtsp://your-server/stream"
                 Log.e(TAG, "播放失败: " + errorCode + ", " + errorMessage));
 ```
 
-### 2.4 绑定 LifecycleOwner
+### 2.5 绑定 LifecycleOwner
 
 如果页面希望在生命周期结束时自动释放播放器，可以直接传入 `LifecycleOwner`：
 
@@ -81,7 +103,7 @@ StreamPlayer player = StreamPlayer.play(surfaceView, "rtsp://your-server/stream"
 StreamPlayer player = StreamPlayer.play(this, surfaceView, "rtsp://your-server/stream");
 ```
 
-### 2.5 需要调参时再使用 `StreamConfig`
+### 2.6 需要调参时再使用 `StreamConfig`
 
 ```java
 StreamConfig config = new StreamConfig.Builder("rtsp://your-server/stream")
@@ -92,7 +114,7 @@ StreamConfig config = new StreamConfig.Builder("rtsp://your-server/stream")
 StreamPlayer player = StreamPlayer.playWithConfig(this, surfaceView, config);
 ```
 
-### 2.6 先创建，稍后再开始播放
+### 2.7 先创建，稍后再开始播放
 
 适合多宫格、批量预创建、先绑定回调再统一开始的场景：
 
@@ -110,7 +132,7 @@ StreamPlayer player = StreamPlayer.prepare(this, surfaceView, config)
 player.play();
 ```
 
-### 2.7 RTP 网络流与 RTP 字节注入
+### 2.8 RTP 网络流与 RTP 字节注入
 
 静态 RTP Payload Type（例如 RTP/MPEG-TS 的 PT=33）可以直接作为普通地址播放：
 
@@ -341,7 +363,7 @@ player.attachSurface(surfaceView);
 
 说明：
 
-- 适合先进行无界面分析、后续再显示预览画面的场景
+- 适合先无预览播放、后续再显示画面的场景
 - 配置 `allowStartWithoutSurface(true)`，并选择软件解码或硬解 `CPU_FRAME_OPENGL` 后，启动时不要求提供 `Surface`
 - 挂载后复用当前流，不需要重新拉流
 
@@ -353,29 +375,16 @@ player.detachSurface();
 
 说明：
 
-- 适合从“分析 + 预览”回到“纯分析”模式
+- 适合从预览切换为无预览播放
 - 仅移除预览，不会自动停止流
-- 与 `setBuiltinRenderEnabled(false)` 不同，这是 surface 绑定层面的切换
 
-### 3.11 YUV 数据导出控制
+### 3.11 YUV 主动取帧
 
-```java
-YuvExportControlHandle handle = player.registerYuvProcessorWithExportControl(processor);
-if (handle != null) {
-    handle.setOutputFormat(YUVPixelFormat.NV12);
-    handle.disableExport();
-}
-```
+`player.openLatestYuvSource()` 返回主动 Source，只支持硬解 OPENGL_TEXTURE。设置格式、尺寸、最大 FPS，在后台调用 `acquireLatest()`，处理完成关闭 lease。完整契约见第八节及 [迁移说明](docs/yuv-pull-migration.md)。
 
-说明：
+### 3.12 RGB 主动取帧
 
-- 适用于按需取帧、低频分析或持续接收 YUV 数据
-- SDK 不会自动限制导出帧率；应用可通过单帧请求方法自行控制频率
-- `setOutputFormat(...)` 只决定导出的 YUV 布局，不改变频率语义
-- `YUV420P` 适用范围最广；`NV12` / `NV21` 适合需要半平面输出的场景
-- 如果不需要导出，直接保持 `disableExport()`
-- 如果需要持续导出，再切换为 `enableMetadataContinuous()` 或 `enableFrameDataContinuous()`
-- 不再使用时先调用 `handle.close()`，再通过 `unregisterYuvProcessor(processor)` 注销处理器
+`player.openLatestRgbSource(config)` 打开 RGB/BGR 模型输入 Source；`player.getRgbPerformanceStats()` 查询当前 RGB Source 的累计统计。只支持硬解 `OPENGL_TEXTURE`，与同流内置 AI 互斥。示例见 [RGB 预处理](#rgb-预处理模型输入)。
 
 ---
 
@@ -545,40 +554,10 @@ new StreamConfig.Builder(url)
         .build();
 ```
 
-- `setBuiltinRenderEnabled(false)` 是运行时渲染开关，不代表播放器可以在无 Surface 条件下启动
 
-### 5.3 无 Surface 分析示例
+### 5.3 无 Surface 播放
 
-```java
-StreamConfig config = new StreamConfig.Builder(url)
-        .video(VideoOptions.software())
-        .audio(AudioOptions.disabled())
-        .allowStartWithoutSurface(true)
-        .build();
-
-StreamPlayer player = StreamPlayer.prepare(this, config);
-
-IYUVFrameProcessor processor = new IYUVFrameProcessor() {
-    @Override
-    public YUVProcessMode getProcessMode() {
-        return YUVProcessMode.OBSERVE_ONLY;
-    }
-
-    @Override
-    public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
-        Log.i(TAG, "分析帧: " + frame.width + "x" + frame.height);
-        return YUVProcessResult.passthrough();
-    }
-};
-
-if (!player.registerYuvProcessor(processor)) {
-    throw new IllegalStateException("YUV processor registration failed");
-}
-player.play();
-
-player.attachSurface(surfaceView);   // 需要预览时再挂载
-player.detachSurface();              // 回到纯分析模式
-```
+软件解码和 CPU_FRAME_OPENGL 的 `allowStartWithoutSurface(true)` 播放能力保留，可用 attachSurface/detachSurface 控制预览。这些路径不支持业务 YUV 主动导出；原 Headless 回调分析示例已移除。主动取帧使用硬解 OPENGL_TEXTURE。
 
 ### 5.4 断流恢复相关参数
 
@@ -775,447 +754,130 @@ player.setOnRecordingStopped(() -> {
 
 ## 八、YUV 数据处理
 
-> YUV 数据处理能力按视频模式分为以下几类：
-> 1. 软件解码：支持 `OBSERVE_ONLY / PROCESS_AND_RENDER / CUSTOM_RENDER_ONLY / IAsyncYUVProcessor`，并支持导出控制
-> 2. 硬解 `OPENGL_TEXTURE`：支持 `OBSERVE_ONLY / IAsyncYUVProcessor`，并支持导出控制
-> 3. 硬解 `CPU_FRAME_OPENGL`：提供 CPU 帧输出，可注册 YUV 处理器并使用导出控制；适合无 Surface 分析或需要硬解后 CPU/GPU 处理的场景
-> 4. 硬解 `SURFACE_DIRECT`：不提供 CPU 可访问的 YUV 数据
->
-> 补充说明：
-> - `VideoOptions.hardware(OPENGL_TEXTURE)` 支持将画面转换为 CPU 可访问的 YUV 数据；默认格式为 `YUV420P`，导出控制句柄还可请求 `NV12 / NV21`
-> - 硬解 `OPENGL_TEXTURE` 的 YUV 回调会增加 GPU 到 CPU 的数据传输和像素格式转换开销
-> - 软件解码、硬解 `OPENGL_TEXTURE` 和硬解 `CPU_FRAME_OPENGL` 均支持导出控制；调用 `disableExport()` 后，处理器不再收到 YUV 导出数据
-> - `PROCESS_AND_RENDER` / `CUSTOM_RENDER_ONLY` 仅支持软件解码
-> - `IAsyncYUVProcessor` 支持软件解码；在 `VideoOptions.hardware(OPENGL_TEXTURE)` 下也可用于异步观察分析
-> - `VideoOptions.hardware(CPU_FRAME_OPENGL)` 可提供 CPU 帧回调；它不是 `SURFACE_DIRECT` 直出链路
-> - 硬解 `SURFACE_DIRECT` 不支持 YUV 处理回调
+### 8.1 支持范围与播放配置
 
-### 8.1 注册处理器
+业务 YUV 导出使用 `LatestYuvFrameSource` / `YuvFrameLease`，RGB 模型输入使用下一节的主动 Source。两者仅支持硬解 `OPENGL_TEXTURE`，需显式选择该路径：
 
 ```java
-IYUVFrameProcessor processor = new IYUVFrameProcessor() {
-    @Override
-    public int getPriority() {
-        return 100;
-    }
-
-    @Override
-    public YUVProcessMode getProcessMode() {
-        return YUVProcessMode.OBSERVE_ONLY;
-    }
-
-    @Override
-    public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
-        return YUVProcessResult.passthrough();
-    }
-};
-
-boolean success = player.registerYuvProcessor(processor);
+StreamConfig config = new StreamConfig.Builder("rtsp://your-server/stream")
+        .video(VideoOptions.hardware(StreamConfig.HardwareRenderMode.OPENGL_TEXTURE))
+        .build();
+StreamPlayer player = StreamPlayer.playWithConfig(this, surfaceView, config);
 ```
 
-### 8.1.1 注册处理器并获取导出控制句柄
+默认播放的 `SURFACE_DIRECT`、软件解码和 `CPU_FRAME_OPENGL` 不提供这些业务导出接口。旧 YUV/RGB 回调、Future 和导出控制句柄已经删除，宿主需重新编译并迁移调用。
 
-如果应用需要按需获取帧数据或控制导出频率，应使用带导出控制句柄的注册方法：
+### 8.2 YUV 主动获取
 
-```java
-YuvExportControlHandle handle = player.registerYuvProcessorWithExportControl(processor);
-if (handle != null) {
-    handle.setOutputFormat(YUVPixelFormat.NV12);
-    handle.disableExport();
-}
-```
-
-说明：
-
-- `registerYuvProcessorWithExportControl(...)` 返回 `YuvExportControlHandle`
-- 新建句柄初始就是 `DISABLED`；`disableExport()` 可显式恢复为不导出状态
-- `enableMetadataContinuous()` 表示持续导出帧元数据
-- `enableFrameDataContinuous()` 表示持续导出完整 YUV 帧数据
-- `requestNextMetadata()` 表示只请求下一帧的元数据
-- `requestNextFrameData()` 表示只请求下一帧的完整 YUV 数据
-- `setOutputFormat(YUVPixelFormat format)` 表示设置该导出句柄期望收到的 YUV 输出布局
-- `close()` 会关闭该导出控制句柄
-- `close()` 不等同于注销处理器；完整清理还需要 `unregisterYuvProcessor(processor)`
-- 句柄关闭后，不应再继续调用其导出控制方法
-
-补充说明：
-
-- 上述方法只设置导出模式与输出格式，不提供自动帧率限制
-- 应用如需 1fps、5fps、10fps 等固定频率，可定时调用 `requestNextFrameData()` / `requestNextMetadata()`
-- `setOutputFormat(...)` 会影响 YUV 数据转换和内存开销：
-  - 硬解 `OPENGL_TEXTURE` 下，请求 `NV12` 可减少 U、V 平面拆分开销
-  - 请求 `YUV420P` 时，输出三个独立的 Y、U、V 平面
-  - 请求 `NV21` 时，会输出 VU 交错布局
-- 同一播放器存在多个导出句柄且格式要求不一致时，SDK 统一输出 `YUV420P`
-
-### 8.1.2 使用单帧请求控制导出频率
-
-如需按 1fps、5fps 等固定频率导出，应用可以定时请求下一帧数据：
-
-示例：
+流创建后，在业务后台线程打开 Source 并按需取帧：
 
 ```java
-private final Handler yuvHandler = new Handler(Looper.getMainLooper());
-private YuvExportControlHandle yuvHandle;
-private final Runnable requestYuvOnce = new Runnable() {
-    @Override
-    public void run() {
-        if (yuvHandle != null && !yuvHandle.isClosed()) {
-            yuvHandle.requestNextFrameData();
+try (LatestYuvFrameSource source = player.openLatestYuvSource()) {
+    if (source == null) return;
+    source.setOutputFormat(YUVPixelFormat.NV21);
+    source.setOutputSize(1920, 1080);
+    source.setMaxFps(10);
+    while (running && !Thread.currentThread().isInterrupted()) {
+        try (YuvFrameLease frame = source.acquireLatest()) {
+            if (frame != null) {
+                analyzeYuv(frame.yBuffer, frame.uBuffer, frame.vBuffer,
+                        frame.width, frame.height, frame.yStride, frame.uvStride);
+            }
         }
-        yuvHandler.postDelayed(this, 200L); // 5fps
+        Thread.sleep(33);
     }
-};
-
-yuvHandle = player.registerYuvProcessorWithExportControl(processor);
-if (yuvHandle != null) {
-    yuvHandle.setOutputFormat(YUVPixelFormat.NV12);
-    yuvHandle.disableExport();
-    yuvHandler.post(requestYuvOnce);
 }
 ```
 
-单帧请求适合：
+`running`、`analyzeYuv(...)` 由宿主实现，工作线程应处理 `InterruptedException` 并退出循环。示例在同一线程串行处理，每次处理完才继续取帧，避免积压业务任务。生产环境也可用单线程定时调度；关闭页面时取消任务、关闭 Source 并释放所有 lease。
 
-- AI 低频分析
-- 按需保存单帧 YUV 数据
-- 控制 1fps / 5fps / 10fps 导出时的数据转换和内存开销
+| 接口 | 行为 |
+| --- | --- |
+| `player.openLatestYuvSource()` | 每流唯一 Source；流未就绪、路径/授权/独占条件不满足时返回 `null` |
+| `setOutputFormat(format)` | 支持 `NV21`、`NV12`、`YUV420P` |
+| `setOutputSize(width, height)` | `(0,0)` 恢复源尺寸；正尺寸在 GPU 下采样，不放大，以 lease 实际尺寸为准 |
+| `setMaxFps(fps)` | `0..240`，`0` 不限频；设置的是提交上限，不保证达到该帧率 |
+| `acquireLatest()` | 非阻塞；首次、没有新发布帧或已持有两个 lease 等情况可返回 `null` |
+| `getStats()` | Source 生命周期计数和当前帧池快照，见 11.12 |
+| `isClosed()` / `close()` | 查询/关闭 Source；关闭可重复调用 |
 
-如果应用更关注数据处理效率，建议优先评估 `YUVPixelFormat.NV12`。
+### 8.3 帧寿命、格式与最新帧语义
 
-### 8.2 注销处理器
+- 只打开 Source 不触发持续导出；`acquireLatest()` 激活约一秒需求窗口。“最新”指 GPU 回读完成并发布的最新帧，不等于当前屏幕帧；空闲后第一次取帧也可能拿到之前留下的帧。对时效敏感的业务应结合 `frameIndex`、`pts` 做去重/时效判断。
+- 每个 Source 最多持有两个 lease，Native 帧池最多三个缓冲；未领取帧可被新帧替换，没有逐帧、无损交付保证，也不是给多个消费者各自保留一份队列。
+- Buffer 是只读 `DirectByteBuffer`。在 lease 关闭前读取，`slice()` / `duplicate()` 不延长寿命，读取与关闭必须同步。Source 或播放器关闭不使已领取的 lease 失效；旧 lease 全部释放后才能重开 Source。
+- NV12 是 Y + UV，NV21 是 Y + VU；交错色度均位于 `uBuffer`，`vBuffer` 为 `null`。YUV420P 为 Y/U/V 三平面。按实际 stride 读取，色度宽高为 `(width + 1) / 2`、`(height + 1) / 2`。
+- 业务支持 ByteBuffer 时无需再次复制。需要独立寿命或下游仅接受 `byte[]` 时，才在关闭 lease 前复制；`YUVConverter.convert(frame, targetFormat)` 返回独立的 `YUVConvertedFrame`。
+- 格式/尺寸切换、恢复重连、Source 关闭重开会使在途旧任务失效，已领取 lease 的内容保持不变。
+- 异步回读与有界帧池避免业务慢消费阻塞等待，但 GPU 导出仍有计算、带宽和提交开销。按业务需要设置尺寸/FPS，不应将“主动取帧”理解为对渲染零开销。
 
-```java
-handle.close();
-boolean success = player.unregisterYuvProcessor(processor);
-```
+### 8.4 录制与统计
 
-使用 `registerYuvProcessorWithExportControl(...)` 时，应同时保留 processor 和 handle，
-关闭句柄后再注销 processor。播放器 `release()` 时会统一清理相关资源。
+Packet 录制可与 YUV Source 同时使用。可能采用 frame 录制的策略需要独占 GPU YUV 回读：已有 Source 或未释放 lease 时启动失败；frame 录制期间打开 Source 返回 `null`。需要时先关闭 Source 并释放 lease，或选择 PacketOnly。
 
-### 8.3 清空全部处理器
+`source.getStats()` 提供发布、领取、空取、丢弃、限频和内存统计；GPU 提交/渲染/回读指标由 `player.getStreamStats()` 提供。各计数属于不同阶段，跨线程耗时不能直接相加。完整口径见 [YUV 主动取帧迁移说明](docs/yuv-pull-migration.md)。
 
-```java
-player.clearYuvProcessors();
-```
+## RGB 预处理（模型输入）
 
-### 8.4 处理模式
+### RGB 配置与获取
 
-#### `OBSERVE_ONLY`
-
-适合 AI 分析、统计、截图辅助等只读场景：
-
-```java
-return YUVProcessResult.passthrough();
-```
-
-支持范围：
-
-- 软件解码：支持
-- 硬解 + `OPENGL_TEXTURE`：支持
-- 硬解 + `CPU_FRAME_OPENGL`：支持
-- 硬解 + `SURFACE_DIRECT`：不支持，注册会返回 `false` / `null`
-
-#### `PROCESS_AND_RENDER`
-
-适合滤镜、美颜、水印等处理后再渲染的场景：
+使用前述硬解 OpenGL 播放配置。创建流后，在工作线程打开 Source：
 
 ```java
-return YUVProcessResult.renderProcessed(processedY, processedU, processedV);
-```
-
-如果输出带 stride/padding，或处理后尺寸、像素格式发生变化，使用显式描述符重载：
-
-```java
-return YUVProcessResult.renderProcessed(
-        frame.width,
-        frame.height,
-        frame.yStride,
-        frame.uvStride,
-        frame.format,
-        processedY,
-        processedU,
-        processedV
-);
-```
-
-要求：
-
-- 输出缓冲区必须由 `ByteBuffer.allocateDirect(...)` 创建
-- 支持的输出格式为 `YUV420P / NV12 / NV21`
-- 该模式仅支持软件解码；硬件解码不会使用处理后的数据替换显示画面
-
-#### `CUSTOM_RENDER_ONLY`
-
-适合完全自定义渲染，跳过内置渲染：
-
-```java
-return YUVProcessResult.skipRender();
-```
-
-支持范围：
-
-- 软件解码：支持
-- 硬件解码：不会关闭默认画面输出
-
-### 8.5 异步处理器
-
-耗时操作可以实现 `IAsyncYUVProcessor`：
-
-```java
-IAsyncYUVProcessor asyncProcessor = new IAsyncYUVProcessor() {
-    private final AtomicLong asyncSubmitted = new AtomicLong();
-
-    @Override
-    public int getPriority() {
-        return 20;
-    }
-
-    @Override
-    public YUVProcessMode getProcessMode() {
-        return YUVProcessMode.OBSERVE_ONLY;
-    }
-
-    @Override
-    public YUVProcessResult onProcessFrame(YUVFrameInfo frame) {
-        // IAsyncYUVProcessor 仍要求实现此方法；异步处理时不会调用
-        return YUVProcessResult.passthrough();
-    }
-
-    @Override
-    public CompletableFuture<YUVProcessResult> processFrameAsync(YUVFrameInfo frame) {
-        asyncSubmitted.incrementAndGet();
-        return CompletableFuture.supplyAsync(() -> {
-            return YUVProcessResult.passthroughWithMetadata("done");
-        });
-    }
-
-    @Override
-    public long getAsyncTimeout() {
-        return 2000;
-    }
-};
-
-player.registerYuvProcessor(asyncProcessor);
-```
-
-说明：
-
-- 异步处理器通过 `processFrameAsync()` 接收帧，不会额外触发 `onProcessFrame()`
-- 由于接口继承关系，仍需实现 `onProcessFrame()`，但异步处理时不会调用它
-- 如需统计异步提交次数，应在 `processFrameAsync()` 内计数，而不是依赖 `onProcessFrame()`
-- `processFrameAsync()` 在独立线程执行
-- 传入的 `frame` 是独立帧副本，可以跨线程持有
-- 可通过 `getSnapshotCopyMode()` 控制复制范围，例如只复制亮度平面
-- 异步任务超时后会被标记为失败，后续结果不再生效
-- 软件解码、硬解 `OPENGL_TEXTURE` 和硬解 `CPU_FRAME_OPENGL` 均支持异步观察分析；异步处理结果不会替换硬件解码的显示画面
-- 没有有效的导出请求时，SDK 不会为处理器生成 YUV 帧数据
-
-补充：
-
-- 软件解码、硬解 `OPENGL_TEXTURE` 和硬解 `CPU_FRAME_OPENGL` 均支持相同的导出控制方法
-- `disableExport()` / `requestNextFrameData()` / `enableFrameDataContinuous()` 并不只针对硬解
-- `setOutputFormat(...)` 同时适用于软件解码和硬解 `OPENGL_TEXTURE`；回调中的 `YUVFrameInfo.format` 表示实际输出格式
-
-### 8.6 内置渲染控制
-
-```java
-player.setBuiltinRenderEnabled(false);
-boolean enabled = player.isBuiltinRenderEnabled();
-int count = player.getYuvProcessorCount();
-```
-
-说明：
-
-- `setBuiltinRenderEnabled(false)` 主要用于软件解码下的 `CUSTOM_RENDER_ONLY`
-- 硬件解码模式下，该设置不会关闭硬件解码器的默认画面输出
-
-### 8.7 按需导出建议
-
-仅在需要时获取一帧 YUV 数据，可以减少持续导出带来的性能开销：
-
-- 平时 `disableExport()`
-- 注册后先 `setOutputFormat(YUVPixelFormat.NV12)`
-- 需要数据时调用 `requestNextFrameData()`
-- 完成一次回调后会自动恢复为不导出状态
-
-这种方式适合按需保存、低频分析和离线处理。需要连续接收每一帧时，使用 `enableFrameDataContinuous()`。
-
-### 8.8 `YUVFrameInfo` 常用字段
-
-- `streamId`
-- `width / height`
-- `yStride / uvStride`
-- `pts`
-- `frameIndex`
-- `format`
-- `yBuffer / uBuffer / vBuffer`
-
-注意：
-
-- 请求完整帧数据时，`yBuffer/uBuffer/vBuffer` 为直接缓冲区；只导出元数据时这些字段可能为空，处理器不应读取
-- 同步 `IYUVFrameProcessor` 的 buffer 仅在 `onProcessFrame()` 回调期间有效；需要长期持有时请复制数据或调用 `convertTo(...)`
-- 异步 `IAsyncYUVProcessor` 收到的是异步专用快照，可跨线程持有，但仍应遵守 `YUVSnapshotCopyMode` 对复制范围的约束
-- 使用 `registerYuvProcessor(...)` 注册时，默认持续导出 `YUV420P`
-- 使用导出控制句柄时，输出格式由 `setOutputFormat(YUV420P/NV12/NV21)` 指定；多个句柄的格式要求不一致时统一输出 `YUV420P`
-
-### 8.9 YUV 统计
-
-```java
-YuvPerformanceStats perfStats = player.getYuvPerformanceStats();
-YuvMemoryStats memoryStats = player.getYuvMemoryStats();
-player.resetYuvPerformanceStats();
-```
-
-`YuvPerformanceStats` 字段：
-
-- `totalFramesProcessed`
-- `totalJniCalls`
-- `avgProcessingTimeMs`
-- `maxProcessingTimeMs`
-- `asyncTasksSubmitted`
-- `asyncTasksCompleted`
-- `asyncTasksFailed`
-- `asyncTasksDropped`
-- `asyncQueueDepth`
-- `asyncSnapshotsCreated`
-- `snapshotBytesCopied`
-- `renderProcessedFrames`
-- `jniTransientWrappersCreated`
-- `jniOwnedWrappersCreated`
-
-`YuvMemoryStats` 字段：
-
-- `bufferPoolSize`
-- `totalMemory`
-
-### RGB 预处理（模型输入）
-
-RGB 预处理用于把视频帧转换为模型通常需要的 `RGB888` 或 `BGR888` 输入，并完成尺寸变换、
-letterbox 和 padding。Tensor layout、dtype、归一化、量化和模型推理不属于 SDK 的 RGB
-预处理范围，应由模型适配器自行处理。
-
-#### 注册 RGB 处理器
-
-每个流最多注册一个 RGB 处理器。生产代码推荐使用带生命周期句柄的接口：
-
-RGB 预处理与 YUV 数据导出共用同一授权能力。调用注册接口前，SDK 会执行授权检查；未授权
-时注册失败（`registerRgbProcessor(...)` 返回 `false`，
-`registerRgbProcessorHandle(...)` 返回 `null`），同时记录与 YUV 导出相同的授权错误。播放、
-预览和不读取帧数据的普通渲染不受该 RGB/YUV 数据授权门禁影响。
-
-```java
-RgbPreprocessConfig config = RgbPreprocessConfig.builder()
+RgbPreprocessConfig rgbConfig = RgbPreprocessConfig.builder()
         .size(640, 640)
+        .maxFps(10)
         .resizeMode(RgbPreprocessConfig.ResizeMode.LETTERBOX)
+        .paddingMode(RgbPreprocessConfig.PaddingMode.CENTER)
         .padding(114, 114, 114)
         .outputFormat(RgbPreprocessConfig.PixelFormat.RGB888)
-        .outputOrder(RgbPreprocessConfig.PixelOrder.RGB)
-        .mode(RgbPreprocessConfig.Mode.GPU)
-        .processMode(RgbPreprocessConfig.ProcessMode.SYNC)
         .build();
 
-RgbRegistrationHandle rgbHandle = player.registerRgbProcessorHandle(
-        config,
-        frame -> {
-            // frame.data 是 RGB888 DirectByteBuffer，只在本次回调期间有效。
-            ByteBuffer modelInput = frame.data.duplicate();
-            runModel(modelInput, frame.width, frame.height, frame.stride);
-        });
-
-if (rgbHandle == null) {
-    throw new IllegalStateException("RGB processor registration failed");
+try (LatestRgbFrameSource source = player.openLatestRgbSource(rgbConfig)) {
+    while (running && !Thread.currentThread().isInterrupted()) {
+        try (RgbFrameLease frame = source.acquireLatest()) {
+            if (frame != null) {
+                analyzeRgb(frame.data, frame.width, frame.height, frame.stride);
+            }
+        }
+        Thread.sleep(33);
+    }
+    RgbPerformanceStats stats = player.getRgbPerformanceStats();
+    Log.i(TAG, "RGB published=" + stats.completed + ", failed=" + stats.failed);
 }
-
-// 播放器或模型不再使用 RGB 时：
-rgbHandle.close();
 ```
 
-也可以使用 `registerRgbProcessor(config, processor)`，但应用必须自行调用
-`unregisterRgbProcessor(processor)`。注销时已经开始执行的同步/GPU 回调会自然返回，不能依赖
-注销立即中断回调。
+`analyzeRgb(...)` 为宿主同步模型处理函数；异步模型任务必须在完成数据读取后才关闭 lease。线程中断处理与 YUV 示例相同。流未就绪、路径/授权不满足，或同流已有 RGB Source/内置 AI/未释放旧 lease 时，打开操作抛出 `IllegalStateException`。
 
-#### 解码路径与 RGB 后端
+| 配置 | 默认值与范围 |
+| --- | --- |
+| `size(width, height)` | `640×640`；各边 `1..4096`，总像素数不超过 `4096×2160` |
+| `maxFps(fps)` | `10`；`0..240`，`0` 不限频 |
+| `resizeMode(mode)` | `LETTERBOX` 等比缩放并填充；`STRETCH` 拉伸 |
+| `paddingMode(mode)` | `CENTER` 居中；`TOP_LEFT` 左上对齐 |
+| `padding(r, g, b)` | `(114,114,114)`；各分量 `0..255` |
+| `outputFormat(format)` | `RGB888`；也支持 `BGR888` |
 
-| 解码/渲染模式 | `Mode.CPU` | `Mode.GPU` | 说明 |
-| --- | --- | --- | --- |
-| 软件解码 | 支持 | 不支持 | CPU 路径使用可读的 YUV/AVFrame |
-| 硬解 `CPU_FRAME_OPENGL` | 支持 | 不支持 | 硬解帧先进入 CPU 可读帧路径 |
-| 硬解 `OPENGL_TEXTURE` | 不支持 | 支持 | 在渲染线程中使用外部纹理、FBO 和 GPU shader |
-| 硬解 `SURFACE_DIRECT` | 不支持 | 不支持 | 没有 SDK 可读的帧输入 |
+RGB 配置在 Source 生命周期内不可变；修改时先关闭 Source、释放 lease，再用新配置打开。Source 每流唯一，与内置 AI 互斥。仅打开不持续导出、约一秒需求窗口、非阻塞空取、最多两个 lease、三个池缓冲及关闭后的内存寿命规则与 YUV 一致。
 
-`StreamPlayer.registerRgbProcessor(...)` 会在注册时检查上述组合；不支持的组合返回
-`false`，`registerRgbProcessorHandle(...)` 返回 `null`。硬解 `OPENGL_TEXTURE` 必须使用
-`Mode.GPU`，不能隐式回退到 CPU RGB。
+### RGB 内存与坐标
 
-#### 配置项
+`frame.data` 为只读 DirectByteBuffer，左上为原点，行紧凑排列，`stride = width × 3`。输入为 RGB/BGR 字节；张量布局、浮点归一化、量化等转换由模型适配层负责。
 
-- `size(width, height)`：目标输出尺寸，宽高必须为正数；默认 `640x640`
-- `resizeMode(STRETCH)`：拉伸到目标尺寸
-- `resizeMode(LETTERBOX)`：保持宽高比，在 `padding(...)` 指定的颜色上加边框
-- `outputFormat(RGB888/BGR888)`：每像素 3 字节；必须与 `outputOrder(RGB/BGR)` 匹配
-- `padding(r, g, b)`：letterbox 填充颜色，范围为 `0..255`
-- `mode(CPU/GPU)`：选择预处理后端，具体可用后端由解码模式决定
-- `processMode(SYNC/ASYNC)`：CPU 路径的回调交付方式；GPU 路径已经在渲染线程完成 shader
-  和 readback，`ASYNC` 只影响结果交付，不会把 GPU 计算迁移到 CPU worker
-- `outputStrideAlignment(...)`：CPU 路径可按需要设置；GPU RGB 当前要求为 `1`，否则
-  `build()` 会抛出 `IllegalArgumentException`
-- `queueCapacity(1..8)` 与 `dropPolicy(...)`：仅对 CPU `ASYNC` 结果队列生效
-- `explicitStaging(...)`：控制 CPU 路径是否允许显式 staging；不改变 GPU shader 的执行位置
+lease 提供 `sourceWidth/sourceHeight`、`resizedWidth/resizedHeight`、`padLeft/padTop`、`scaleX/scaleY`。模型坐标反算源图坐标：
 
-#### 回调数据与生命周期
-
-`RgbFrameInfo` 常用字段包括：
-
-- `width / height`：RGB 输出尺寸
-- `stride`：每行字节数；RGB888/BGR888 且 alignment 为 1 时通常为 `width * 3`
-- `size`：有效 RGB 字节数
-- `formatValue`：`0=RGB888`、`1=BGR888`
-- `orderValue`：`0=RGB`、`1=BGR`
-- `scale / resizedWidth / resizedHeight / padLeft / padTop`：letterbox 的缩放和边框信息
-- `pts / frameIndex`：源帧时间戳和序号
-- `data`：瞬时 DirectByteBuffer
-
-`data` 只在 `onProcessFrame()` 回调期间有效。模型需要异步持有数据时，应在回调内复制到
-自己的 buffer；不能把 `ByteBuffer` 或底层 native 内存保存到回调之外。`copyData()` 可用于
-生成 `byte[]`，但会产生一次额外复制。
-
-#### GPU RGB 的设备兼容与安全回退
-
-硬解 `OPENGL_TEXTURE + Mode.GPU` 依赖 EGL OpenGL ES 3、外部纹理扩展、shader 编译/link、
-FBO 和 GPU readback。SDK 会在渲染线程创建 RGB shader program，并在真正调用
-`glUniform*()` 前确认 program 和 uniform location 有效。
-
-某些设备或驱动可能不支持该 GPU RGB 能力。此时 SDK 会禁用 RGB GPU 预处理并保留主预览
-链路，不会把 `glUniform*()` 调用发送到未绑定的 program，也不会因为该可选功能导致播放器
-崩溃。应用应通过注册结果、RGB 回调数量和性能统计判断 RGB 是否实际可用；如果业务必须拿到
-RGB 数据，应在能力探测失败时选择软件解码或硬解 `CPU_FRAME_OPENGL`，再注册 `Mode.CPU`。
-
-GPU RGB 预处理使用单个受控的 FBO/PBO/fence readback 槽位。当前 GPU readback 尚未完成时，
-新帧可能被丢弃，以避免隐式 GPU 同步；这属于低延迟设计，不代表播放器主画面丢帧。
-
-#### RGB 性能统计
-
-```java
-RgbPerformanceStats stats = player.getRgbPerformanceStats();
-Log.i(TAG, "RGB submitted=" + stats.submitted
-        + ", completed=" + stats.completed
-        + ", failed=" + stats.failed
-        + ", dropped=" + stats.dropped
-        + ", outputBytes=" + stats.outputBytes);
+```text
+sourceX = (modelX - padLeft) / scaleX
+sourceY = (modelY - padTop) / scaleY
 ```
 
-统计字段：
+应先处理落在 padding 区域的检测框，再裁剪到源尺寸。叠加到预览时还需应用预览的缩放、留边、旋转/镜像变换。`pts` 单位为微秒，`frameIndex` 用于识别帧；模型推理完成时预览可能已前进，应按业务需求丢弃过期检测结果。
 
-- `submitted / completed / failed`：提交、成功交付和失败的帧数
-- `backendUnavailable`：CPU 处理路径因后端不可用而拒绝处理的次数
-- `dropped`：CPU 异步队列溢出丢弃的任务数；GPU readback 槽位丢帧不一定计入此字段
-- `queueDepth`：当前 CPU 异步队列深度
-- `conversionTimeUs`：CPU `libswscale` 转换累计耗时；GPU shader 时间不计入此字段
-- `outputBytes`：已交付的 RGB 字节数
+### RGB 统计
 
-处理器注销后，`getRgbPerformanceStats()` 返回全零快照；需要长期观察时应在句柄关闭前读取
-并保存统计结果。
+在关闭 Source 前调用 `player.getRgbPerformanceStats()`；统计对应当前 RGB Source（含内置 AI 使用的 Source）。`submitted` 为需求/限频放行的尝试，`completed` 为成功发布，`failed/backendUnavailable/dropped` 为失败及丢弃计数。`conversionTimeUs` 是 RGB/BGR 打包累计时间，`gpuSubmitTimeUs` 是渲染线程提交耗时，`readbackTimeUs` 是 worker map/unmap 耗时。它们是 CPU 墙钟耗时，不是 GPU timer。
+
+平均耗时应使用相同测量窗口的计数/时间增量，并按对应阶段选择分母；`*MaxUs` 是含预热的 Source 生命周期最大值，不可用两次快照相减。`outstandingLeases/poolBuffers` 为瞬时值。
 
 ---
 
@@ -1269,14 +931,9 @@ VideoTransformManager.setZoom(player.getStreamId(), 2.0f, 0.5f, 0.5f);
 VideoTransformManager.resetTransform(player.getStreamId());
 ```
 
-### 9.6 OSD 与便捷切换
+### 9.6 便捷切换
 
 ```java
-VideoTransformManager.setChannelName(player.getStreamId(), "一楼大厅");
-VideoTransformManager.setShowTimestamp(player.getStreamId(), true);
-VideoTransformManager.setShowRecordingIndicator(player.getStreamId(), true);
-VideoTransformManager.setAlarmBlink(player.getStreamId(), false);
-
 VideoTransformManager.Rotation rotation =
         VideoTransformManager.rotateNext(player.getStreamId());
 boolean mirrored = VideoTransformManager.toggleMirror(player.getStreamId());
@@ -1573,42 +1230,15 @@ Surface 启动；它不是 `RecoveryStats` 的字段。
 - `getCaptureMode()`
   截图模式。
 
-### 11.9 `YUVFrameInfo`
+### 11.9 `YuvFrameLease` 与 `LatestYuvFrameSource`
 
-说明：同步 YUV 回调中的单帧信息，`ByteBuffer` 只在 `onProcessFrame()` 调用期间有效；异步处理器
-收到的是独立快照，可跨线程持有。
+帧字段：`streamId`、`width/height`、`yStride/uvStride`、`pts`（微秒）、`frameIndex`、`format`、只读 `yBuffer/uBuffer/vBuffer`。NV12/NV21 的交错 UV/VU 存放在 uBuffer，vBuffer 为空。必须在 close 前读取，duplicate 不延长生命周期。无 copyYData 等隐含复制方法。
 
-常用字段：
-
-- `streamId`
-  所属流 ID。
-- `width / height`
-  分辨率。
-- `yStride / uvStride`
-  平面步长。
-- `pts`
-  时间戳。
-- `frameIndex`
-  帧序号。
-- `format`
-  当前像素格式。
-- `yBuffer / uBuffer / vBuffer`
-  原始 YUV 数据。
-
-常用方法：
-
-- `copyYData() / copyUData() / copyVData()`
-  复制当前帧数据。
-- `getYSize() / getUSize() / getVSize()`
-  获取平面大小。
-- `isPlanar() / isSemiPlanar()`
-  判断像素格式。
-- `convertTo(targetFormat)`
-  转换为独立副本格式。
+Source 每流唯一、最多两个 lease。close Source 或播放器不会使已领取 lease 失效。详细使用方法及限制见 [迁移说明](docs/yuv-pull-migration.md)。
 
 ### 11.10 `YUVConvertedFrame`
 
-说明：通过 `YUVFrameInfo.convertTo(...)` 或 `YUVConverter` 得到的独立副本，可安全在回调外持有。
+说明：通过 `YUVConverter.convert(YuvFrameLease, YUVPixelFormat)` 得到的独立副本，可在 lease 关闭后持有。
 
 常用字段：
 
@@ -1627,41 +1257,7 @@ Surface 启动；它不是 `RecoveryStats` 的字段。
 - `getYSize() / getUSize() / getVSize()`
 - `toPackedData()`
 
-### 11.11 `YUVProcessResult`
-
-说明：YUV 处理器返回结果，用来决定后续渲染行为。
-
-补充：
-
-- `RENDER_PROCESSED` 仅在软件解码模式下使用处理后的数据进行渲染
-- 显式描述符可声明处理后输出的尺寸、stride 与像素格式
-
-核心字段：
-
-- `resultType`
-  结果类型。
-- `processedYUV`
-  处理后的 YUV 数据。
-- `processedWidth / processedHeight`
-  处理后输出尺寸，`<=0` 时沿用输入。
-- `processedYStride / processedUVStride`
-  处理后 plane stride，`<=0` 时按紧凑布局解析。
-- `processedFormatValue`
-  处理后像素格式值，`<0` 时沿用输入格式。
-- `metadata`
-  附加元数据。
-
-常用工厂方法：
-
-- `passthrough()`
-- `passthroughWithMetadata(metadata)`
-- `skipRender()`
-- `renderProcessed(y, u, v)`
-- `renderProcessedWithMetadata(y, u, v, metadata)`
-- `renderProcessed(width, height, yStride, uvStride, format, y, u, v)`
-- `renderProcessedWithMetadata(width, height, yStride, uvStride, format, y, u, v, metadata)`
-
-### 11.12 `YUVPixelFormat`
+### 11.11 `YUVPixelFormat`
 
 说明：YUV 像素格式枚举。
 
@@ -1672,52 +1268,21 @@ Surface 启动；它不是 `RecoveryStats` 的字段。
 - `NV21`
 - `UNKNOWN`
 
-### 11.13 `YUVProcessMode`
+### 11.12 `YuvSourceStats`
 
-说明：YUV 处理模式枚举。
+通过 `LatestYuvFrameSource.getStats()` 查询 Source 生命周期计数、当前配置和帧池内存。字段及口径见 [迁移说明](docs/yuv-pull-migration.md)。
 
-常见值：
+### 11.13 `RgbPreprocessConfig`、`LatestRgbFrameSource` 与 `RgbFrameLease`
 
-- `OBSERVE_ONLY`
-- `PROCESS_AND_RENDER`
-- `CUSTOM_RENDER_ONLY`
+`RgbPreprocessConfig.builder()` 配置 GPU 缩放、padding 和 RGB/BGR 排列。`LatestRgbFrameSource` 提供 `acquireLatest()`、`isClosed()`、`close()`。
 
-补充：
+`RgbFrameLease` 提供 `streamId`、`width/height/stride/dataSize`、`sourceWidth/sourceHeight`、`resizedWidth/resizedHeight`、`padLeft/padTop`、`scaleX/scaleY`、`pts`（微秒）、`frameIndex`、`format`、只读 `data`，以及 `isClosed()` / `close()`。缓冲仅在 lease 关闭前有效，详见 [RGB 预处理](#rgb-预处理模型输入)。
 
-- `PROCESS_AND_RENDER` 与 `CUSTOM_RENDER_ONLY` 仅支持软件解码
-- 硬件解码模式不会应用这两种模式的渲染控制
+### 11.14 `RgbPerformanceStats`
 
-### 11.14 `YuvPerformanceStats`
+由 `player.getRgbPerformanceStats()` 获取，包含当前 RGB Source 的累计发布/失败/耗时统计与瞬时持帧数。该对象不是 Source，也不拥有帧内存。字段含义见 RGB 统计一节。
 
-说明：YUV 处理性能统计对象。
-
-字段：
-
-- `totalFramesProcessed`
-- `totalJniCalls`
-- `avgProcessingTimeMs`
-- `maxProcessingTimeMs`
-- `asyncTasksSubmitted`
-- `asyncTasksCompleted`
-- `asyncTasksFailed`
-- `asyncTasksDropped`
-- `asyncQueueDepth`
-- `asyncSnapshotsCreated`
-- `snapshotBytesCopied`
-- `renderProcessedFrames`
-- `jniTransientWrappersCreated`
-- `jniOwnedWrappersCreated`
-
-### 11.15 `YuvMemoryStats`
-
-说明：YUV 处理内存统计对象。
-
-字段：
-
-- `bufferPoolSize`
-- `totalMemory`
-
-### 11.16 `RtpPushConfig` 与 `RtpPushSource`
+### 11.15 `RtpPushConfig` 与 `RtpPushSource`
 
 `RtpPushConfig.h264()` / `h265()` 创建 RTP 视频输入配置。默认值为：
 `payloadType=96`、`clockRate=90000`、`formatParameters=""`、`maxPacketBytes=65507`。
@@ -1738,20 +1303,7 @@ RTP 头），不能只提交 NAL payload。常用方法：
 `awaitReceiverReady(...)` 应在工作线程调用，并可能抛出 `InterruptedException`；`close()` 可重复调用，
 播放器释放后应关闭 `RtpPushSource`。
 
-### 11.17 YUV 导出控制类型
-
-`YuvExportControlHandle` 的导出状态由以下方法控制：
-
-- `disableExport()`
-- `enableMetadataContinuous()` / `enableFrameDataContinuous()`
-- `requestNextMetadata()` / `requestNextFrameData()`（one-shot，交付后自动回到禁用）
-- `setOutputFormat(YUVPixelFormat)`：支持 `YUV420P`、`NV12`、`NV21`，不接受 `UNKNOWN`
-- `isClosed()`、`getHandleId()`、`close()`
-
-`YuvExportMode` 是 SDK 内部意图枚举，通常不需要应用直接使用。`YUVSnapshotCopyMode` 可
-返回 `FULL_FRAME` 或 `LUMA_ONLY`；`DOWNSCALED` 当前为预留值。
-
-### 11.18 `AudioInfo`、`VideoOptions` 与 `RecoveryOptions`
+### 11.16 `AudioInfo`、`VideoOptions` 与 `RecoveryOptions`
 
 `AudioInfo` 字段为 `sampleRate`、`channels`、`codec`。`VideoOptions` 可通过
 `getDecodeMode()`、`getHardwareRenderMode()`、`getSoftwareRenderMode()` 和
@@ -1760,22 +1312,7 @@ RTP 头），不能只提交 NAL payload。常用方法：
 `RecoveryOptions` 的 `Mode` 为 `DISABLED`、`LIMITED`、`INFINITE`；`maxAttempts(-1)` 表示
 无限恢复，`1..20` 表示有限恢复。`builder()` 默认是 `INFINITE`，并非禁用恢复。
 
-### 11.19 YUV 插件（可选扩展）
-
-需要统一管理可复用 YUV 处理器时，可实现 `YUVPlugin` 并注册到进程级
-`YUVPluginManager.getInstance()`：
-
-```java
-YUVPluginManager plugins = YUVPluginManager.getInstance();
-plugins.registerPlugin(myPlugin);
-List<YUVPlugin> nv12Plugins = plugins.getPluginsForFormat(YUVPixelFormat.NV12);
-```
-
-插件必须提供唯一 `getPluginId()`、`getVersion()`、`getConfig()`、`supportsFormat(...)` 和
-`createProcessor()`。`YUVPluginConfig.Builder` 的默认值为：空名称、空描述、优先级 `100`、
-`enabled=true`。插件管理器提供注册、注销、按格式查询、数量查询和 `clearAll()`。
-
-### 11.20 公开枚举的数值转换
+### 11.17 公开枚举的数值转换
 
 `StreamConfig.TransportProtocol`、`DecodeMode`、`HardwareRenderMode`、`SoftwareRenderMode`、
 `LatencyMode`、`ClockPolicy`、`YUVPixelFormat`、`StreamStateCode` 和 `StreamErrorCode` 均提供
