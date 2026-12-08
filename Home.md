@@ -1,7 +1,5 @@
 # Android API 参考文档 更新时间2026-12-08
 
-# Android API 参考文档
-
 本文档介绍 FFmpegStreamPlayer SDK 的 Android 接入方式，以及播放配置、事件回调、截图、录制、画面变换和实时 AI 视频处理接口。
 
 ---
