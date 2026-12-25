@@ -1,4 +1,8 @@
-# Android API 参考文档 更新时间2026-12-08
+# Android API 参考文档 · v2.0.1
+
+[返回首页](https://github.com/anwz0611/android-ffmpeg-rtsp-player/blob/v2.0.1/README.md) · [轻量示例](https://github.com/anwz0611/android-ffmpeg-rtsp-player/blob/v2.0.1/quickstart/src/main/java/com/jxj/rtsp/quickstart/MainActivity.kt) · [下载 v2.0.1](https://github.com/anwz0611/android-ffmpeg-rtsp-player/releases/tag/v2.0.1)
+
+新用户可安装 [Quickstart APK](https://github.com/anwz0611/android-ffmpeg-rtsp-player/releases/download/v2.0.1/rtsp-quickstart.apk)，点击「播放离线样片」体验本机 RTP 播放。接入已有应用可直接下载 [核心 AAR](https://github.com/anwz0611/android-ffmpeg-rtsp-player/releases/download/v2.0.1/ffmpegrtsp-lib.aar)。[English guide](https://github.com/anwz0611/android-ffmpeg-rtsp-player/blob/v2.0.1/README.en.md)
 
 本文档介绍 FFmpegStreamPlayer SDK 的 Android 接入方式，以及播放配置、事件回调、截图、录制、画面变换和实时 AI 视频处理接口。
 
@@ -119,8 +123,9 @@ StreamPlayer player = StreamPlayer.play(
 ```
 
 `latency=120000` 对应 120 毫秒，由两端协商实际接收延迟。服务要求流标识或加密时，
-按服务端配置附加 `streamid`、`passphrase` 和 `pbkeylen`。`NetworkOptions` 的连接超时和
-读取超时继续适用。请在业务日志中避免打印包含口令的完整地址。
+按服务端配置附加 `streamid`、`passphrase` 和 `pbkeylen`。拼接地址时可对 `streamid`
+和 `passphrase` 的值使用百分号编码，例如用 `%26` 表示 `&`、用 `%20` 表示空格。
+`NetworkOptions` 的连接超时和读取超时继续适用。请在业务日志中避免打印包含口令的完整地址。
 
 #### 播放 HTTPS
 
@@ -343,7 +348,8 @@ player.release();
 
 - 调用后播放器不可继续使用
 - 可重复调用
-- `release()` 会解绑 `SurfaceView`，并释放播放器占用的相关资源
+- `release()` 会解绑 `SurfaceView`，并异步销毁原生流。返回时底层清理可能仍在进行。
+- 对绑定了 `LifecycleOwner` 的播放器，手动释放也会移除该实例的生命周期观察者。从工作线程释放时，观察者由主线程移除。同一页面的其他播放器仍受各自的生命周期绑定管理。
 
 ### 3.7 设置音量
 
@@ -550,16 +556,31 @@ StreamConfig config = new StreamConfig.Builder(url)
   - `VideoOptions.software(SURFACE)`：软解 + Surface
   - `VideoOptions.software(renderMode, decodeThreads)`：显式指定软解线程；`0` 表示 SDK 自动选择
 - `audio(AudioOptions)`：音频开关、初始化缓冲与主时钟策略。默认 `AudioOptions.disabled()`。
-  - `AudioOptions.enabled()`：启用音频，默认初始化缓冲为 60ms
+  - `AudioOptions.enabled()` 启用音频，默认初始化缓冲为 100 ms。
   - `AudioOptions.disabled()`：关闭音频，也是 `StreamConfig` 默认值
-  - `AudioOptions.builder()`：默认启用音频、`clockPolicy=AUTO`、`initialBufferMs=60ms`；可继续设置 `enabled(...)`、`clockPolicy(...)` 和 `initialBufferMs(...)`
+  - `AudioOptions.builder()` 默认启用音频，使用 `clockPolicy=AUTO` 和 `initialBufferMs=100`。
   - `AudioOptions.builder().clockPolicy(...)`：可选 `AUTO / AUDIO_MASTER / VIDEO_MASTER`
   - `initialBufferMs` 有效范围为 `20..1000`
+  - `adaptiveTrackBuffer(true)` 在低延迟模式下尝试缩小 AudioTrack 缓冲，欠载时再调大。默认关闭。
+  - `catchUpAfterStall(true)` 启用停顿保护和变速追赶。默认关闭，`SMOOTH` 和 `AUDIO_MASTER` 下不生效。可独立于自适应缓冲使用。
+    - 若同时开启 `adaptiveTrackBuffer` 且音轨成功缩小写入上限、仍允许调整并能读取缓冲状态，播放头首次推进前优先写入真实 PCM。未写入 PCM 时不补静音。距最近读取 PCM 或完成待写块达到 40 ms 且连续空读至少两次时，可分块补静音至当前音轨上限，帮助单包输入达到启动阈值。这部分静音计入统计，单独不会触发停顿追赶。调参时建议同时观察首秒补静音时长和音画差。
+    - 播放头开始推进后，每次空读先等待真实 PCM 最多 5 ms。连续空读至少两次且距上次读到 PCM 达到 24 ms 后，按音轨未播放的帧数估算缺口。通常先以 20 ms 为目标，持续空读达到 120 ms 后使用观察到的最大播放头步长（限制在 20～40 ms）。
+    - 若同时开启 `adaptiveTrackBuffer` 且当前音轨成功缩小过写入上限，允许在短停顿期间分两次补入。播放头最近一次推进至少 40 ms、与上次推进相隔 30～50 ms 时，先保留 20 ms 目标。本次推进后再经过 18～28 ms（取上次间隔减 12 ms 与 28 ms 中的较小值）仍缺 PCM，可提前把目标提高到 40 ms。超过本次推进后 50 ms 则不再使用这次预测。每次只写缺口加约 2 ms 余量，按完整采样帧计算。补静音可能增加短抖动后的排队量。
+    - 在上述自适应音轨仍允许调整、欠载计数有效时，连续空读且距上次读到 PCM 达 50 ms、未满 120 ms，可临时把原生入队上限增加 20 ms。要求播放头在上次读取后有推进且最近 50 ms 内仍在推进，音轨至少有 20 ms 空位，原生队列仍为空。每次缺口最多申请一次，按接下来 140 ms 的 PCM 输入计量。短时额度本身不调整读取量、音轨容量或倍速，保留更多音频可能延长排队。
+    - 自适应音轨检测到上述短缺口，且单次连续补静音达到 16 ms、未满 80 ms 时，真实 PCM 恢复后最多观察 1 秒。每约 40 ms 采样一次，按每六次一组计算超出目标的平均排队时长，每次超额最多计入 60 ms。平均超额至少 30 ms 且组末仍超出至少 20 ms 时，可请求 1.02 倍速，持续约 1 秒以内。两次短时加速启动至少间隔 5 秒。观察和加速期间，音轨余量不足 60 ms、总排队降至目标加 10 ms 以内、欠载计数变化或不可读、再次补静音时均结束本次尝试。设备拒绝此档速度后，本会话不再尝试此档。短时加速不会额外限制读取量。
+    - 连续补静音达到 80 ms 后，为接下来 1.6 秒的输入音频预留 60 ms 原生 PCM 空间，替换短时额度。若播放头已推进，且停顿后取得有效的音轨容量和欠载计数，原生队列还可借用最多 120 ms 的音轨空位。计算空位时，取 AudioTrack 有效容量和 160 ms 中的较小值，减去音轨未播放和 Java 待写的时长，最低按零计算。原生入队上限始终不超过 1 秒。
+    - 例如基础上限为 100 ms，音轨容量为 162 ms，已排队 42 ms 且没有待写数据时，原生上限为 278 ms。PCM 移到 Java 后立即扣回相应空位，音轨写满时原生上限回到 160 ms。保留更多补发音频可能增加瞬时排队和追赶时间。
+    - 若同时开启 `adaptiveTrackBuffer` 且之前成功缩小过 AudioTrack，则在原容量内尝试临时放宽写入上限。真实 PCM 恢复 2.5 秒后尝试收回，期间发生欠载则保留较大容量。
+    - 恢复期间，根据播放头和已写入帧数估算 AudioTrack 可写空间。每次最多读取可写空间加约 40 ms 的完整采样帧，仍受 4096 字节上限约束。待写 PCM 会先写完。设备实际可写空间可能随时变化。
+    - 追赶目标为 `initialBufferMs` 与 100 ms 中的较大值。参考原生 PCM、Java 待写和 AudioTrack 未播放时长之和，持续积压时请求保持音调，以 1.04 倍速追赶最多 3 秒，大幅积压时以 1.08 倍速追赶最多 4 秒。
+    - 启动追赶前，若总排队量超出目标至少 140 ms 且音轨余量至少 80 ms，持续 80 ms 后可从 1.12 倍速开始。若总排队量超出目标至少 180 ms 且音轨余量至少 100 ms，确认时间缩短到 40 ms。
+    - 1.12 倍速最多持续 1.4 秒，与 1.08 倍速共用 4 秒时限。超出目标的时长降至 60 ms 以内或音轨余量低于 80 ms 时，下调至 1.08 倍速或结束追赶。唯一例外是总排队量仍超出目标至少 90 ms 且音轨余量在 60 ms 至不足 80 ms 之间，此时允许一次低读数，连续两次则降档。发生欠载、再次补静音或音轨余量低于 40 ms 时直接结束追赶。设备拒绝 1.12 倍速时回退到 1.08 倍速。变速可能影响语音听感。
+  - `compensateClockDrift(true)` 使用连续 RTCP 发送报告估算长期时钟偏差，最多补偿 ±500 ppm。默认关闭，`AUDIO_MASTER` 下不生效。
 - `network(NetworkOptions)`：RTSP 传输、连接/读取超时、socket 缓冲、KeepAlive 和 HTTP(S) 代理。
   - RTSP 公开传输协议为 `TCP / UDP / MULTICAST`，默认 `TCP`
   - 配置 HTTP(S) 代理后，RTSP 自动使用 HTTP(S) 隧道
   - `connectTimeoutMs / readTimeoutMs` 默认均为 3000ms，有效范围为 `500..60000`
-  - `socketBufferBytes` 默认 8192，有效范围为 `512..4194304`
+  - `socketBufferBytes` 在 UDP 和 MULTICAST 下默认请求 2097152 字节（2 MiB），TCP 下默认请求 8192 字节。显式配置范围为 `512..4194304`，实际大小由操作系统决定。
   - `keepAliveIntervalMs` 默认 30000ms，有效范围为 `1000..300000`
   - `proxy(url, username, password)`：设置 HTTP(S) 代理；不需要身份认证时，用户名和密码均传 `null`。用户名和密码必须同时存在或同时为空
   - 代理只接受 `http://`、`https://` 或不带协议的 `host:port`；账号和密码必须同时提供
@@ -590,10 +611,26 @@ new StreamConfig.Builder(url)
 
 无预览 AI 分析使用 Vulkan 路径，见第十章。
 
-### 5.4 断流恢复相关参数
+### 5.4 RTSP 首次连接与断流恢复
+
+RTSP 首次播放和切流打开新地址时也使用 `RecoveryOptions`。首次尝试打开输入使用 `NetworkOptions.connectTimeoutMs`，启动重试使用 `RecoveryOptions.connectTimeoutMs`。流信息探测和后续读包使用 `NetworkOptions.readTimeoutMs`。超时由 FFmpeg 在检查中断回调时响应，实际返回时间可能晚于配置值。
+
+本版三个架构的预编译库对直连 RTSP 的 TCP 控制连接分段检查中断，包括媒体走 UDP 的场景。系统 `connect()` 调用未返回时，播放器每 25 ms 检查一次超时和取消。代理隧道、RTSPS、地址解析和 RTSP 响应等待各有自己的中断检查时机。
+
+同一进程最多允许 64 个此类连接工作任务同时执行。总数达到 56 时，启动重试和断流重连暂停申请新任务，最后 8 个名额留给首次打开和切源。已建立的会话在连接工作线程退出后释放任务名额。超时或取消后仍在系统调用中的任务会继续占用名额，直至线程返回。复用已有连接无需再申请名额。
+
+RTSP 打开返回 `EBUSY` 时，`RecoveryStats.lastErrorCode` 为 `RESOURCE_LIMIT_EXCEEDED(22)`，可通过 `StreamErrorCode.fromValue()` 读取。`isNetworkRelated()` 返回 `true`。播放器按已配置的恢复间隔和次数重试，已发起的重试计入 `attemptCount`。关闭恢复或耗尽重试次数时，播放器报告最终错误。
+
+硬解流登记后，实际申请 MediaCodec 实例时才占用硬解名额。正在等待网络连接的流可以先于正常源创建。实际分配受全局实例上限、设备能力和资源组上限约束。
+
+启用恢复且首次退避不超过 1000 ms 时，若首次打开在等待系统 `connect()` 返回时超时，播放器可将尚未发送 RTSP 请求的套接字保留至第一次重试。退避期间每 10 ms 检查一次，工作线程已返回且套接字可写、无待读数据和错误时，提前结束退避。重试仍计入 `attemptCount`，重新核对地址、端口和对端状态。退避结束时系统调用仍在等待，则重试最多用本轮连接预算的三分之二等待结果，超出后用新套接字。取消、切源或放弃重试会释放保留的连接，后台线程在系统调用返回后释放自己的副本。
+
+首次尝试不计入 `attemptCount`。可恢复的网络错误会使播放器进入 `RECOVERING`，按退避间隔重试。默认无限重试，业务需要限制等待时可选 `limited(n)` 或 `disabled()`。启动期间调用 `stop()`、`switchSource(url)` 或 `release()` 会打断旧请求的连接等待和退避。
+
+中断回调触发超时后，打开输入失败按 `NETWORK_TIMEOUT(4)` 处理。FFmpeg 明确返回 400、401 或 403 时按 `CONFIGURATION_ERROR(30)` 结束，404 按 `STREAM_NOT_FOUND(17)` 结束，503 按可恢复的网络错误处理。达到尝试上限后通过播放器状态和错误回调报告最终错误。硬解等待首帧的路径在进入 `PLAYING` 时才累计恢复成功。
 
 - `RecoveryOptions.disabled()`
-  禁用自动断流恢复。发生断流后直接进入错误状态，由业务决定是否重新播放。
+  禁用自动恢复。RTSP 首次连接失败或播放中断流后，由业务决定是否重新播放。
 - `RecoveryOptions.limited(int maxAttempts)`
   有限恢复策略，`maxAttempts` 表示一次恢复事务中实际执行的最大恢复尝试次数。
 - `RecoveryOptions.infinite()`
@@ -603,11 +640,15 @@ new StreamConfig.Builder(url)
 - `maxAttempts(int)`
   `1..20` 表示有限尝试次数；`-1` 表示无限守护。
 - `retryIntervalMs(int)`
-  两次恢复之间的等待时间。
+  退避基础间隔。连续失败时按指数增加，基础值最高 10 秒，再按流 ID 和尝试次数上下浮动最多 10%。
 - `noPacketTimeoutMs(int)`
   连续未收到数据多长时间后触发恢复。
+- `tcpBacklogCooldownMs(int)`
+  两次 TCP 积压恢复触发之间的最短间隔。传入 15000 到 30000 毫秒选择固定冷却，或传入 `RecoveryOptions.ADAPTIVE_TCP_BACKLOG_COOLDOWN`（0）启用自适应冷却。读取配置用 `getTcpBacklogCooldownMs()`。积压恢复仍需通过 `recoverOnTcpBacklog(true)` 显式开启。
+- `recoverOnTcpBacklog(boolean)`
+  当 RTSP TCP 预览持续积压时，允许通过新连接回到直播位置。默认关闭。适用于再次 PLAY 就能加入当前直播的源。`DISABLED` 模式下关闭此策略。通过 `isRecoverOnTcpBacklog()` 查询。
 - `connectTimeoutMs(int)`
-  单次恢复连接等待上限。
+  启动重试时打开输入的超时值，播放中断流时为单次重连的等待上限。
 
 默认值：
 
@@ -615,6 +656,8 @@ new StreamConfig.Builder(url)
 - `maxAttempts=-1`
 - `retryIntervalMs=300`
 - `noPacketTimeoutMs=1500`
+- `recoverOnTcpBacklog=false`
+- `tcpBacklogCooldownMs=30000`
 - `connectTimeoutMs=3000`
 
 参数边界：
@@ -1095,7 +1138,7 @@ if (session.awaitStopped(30, java.util.concurrent.TimeUnit.SECONDS)) {
 }
 ```
 
-等待时处理 `InterruptedException`；超时后保留依赖资源，待会话结束再释放。模型复用、JSON 配置和后处理示例见 [NCNN 插件接入文档](ffmpegrtsp-ai-vulkan-ncnn/README.md) 与 [完整示例应用](examples/vulkan-provider-host/README.md)。插件版本为 `0.1.0-preview.5`，升级时请核对对应版本的 API。
+等待时处理 `InterruptedException`；超时后保留依赖资源，待会话结束再释放。模型复用、JSON 配置和后处理示例见 [NCNN 插件接入文档](https://github.com/anwz0611/android-ffmpeg-rtsp-player/blob/v2.0.1/docs/vulkan-ai.md) 与 [完整示例应用](https://github.com/anwz0611/android-ffmpeg-rtsp-player/blob/v2.0.1/app/src/main/java/com/jxj/ffmpegrtspplayer/VulkanAiActivity.kt)。插件版本为 `0.1.0-preview.5`，升级时请核对对应版本的 API。
 
 Vulkan AI 使用本节的 Provider 接口；`attachAiSession()` 适用于硬解 OpenGL 路径。
 
@@ -1206,6 +1249,22 @@ boolean released = player.isReleased();
 int streamId = player.getStreamId();
 ```
 
+#### 预览停滞时间
+
+```java
+long idleMs = player.getPreviewIdleTimeMs();
+boolean stalled = idleMs >= 600;
+boolean delayed = idleMs >= 0 && !stalled && player.hasSustainedTcpBacklog();
+```
+
+`getPreviewIdleTimeMs()` 使用单调时钟，返回当前 Surface 距上次成功提交新视频帧的毫秒数。支持 OpenGL 预览和软件渲染。没有有效 Surface、尚未提交首帧、切流中、停播、释放或渲染路径不支持时返回 `-1`。自动重连期间保留原画面的计时，直到新帧提交。读取缓存截图不会刷新计时。
+
+这个值衡量提交间隔，无法反映端到端延迟或确认系统合成器已经显示该帧。单路示例对一般实时视频使用 600 毫秒阈值。低帧率或按事件更新的业务应根据预期帧间隔选择阈值。
+
+`hasSustainedTcpBacklog()` 在当前前台 RTSP TCP 预览已出画、处于播放状态且达到持续积压条件时返回 `true`。查询直接读取播放器的积压状态，适合界面定期检查。默认观测、关闭自动恢复和恢复冷却期间均可使用。切流、分离 Surface、停播和释放后返回 `false`。
+
+单路示例优先提示画面停滞。画面仍在更新且持续积压时显示“画面持续延迟”，积压解除后撤下。积压的计算方法和阈值见下文“RTSP TCP 持续积压”。
+
 ### 12.3 获取播放统计
 
 ```java
@@ -1213,6 +1272,135 @@ String stats = player.getStreamStats();
 ```
 
 播放器尚未创建完成或已经释放时，返回值可能为 `null`。
+
+完整统计中的顶层 `lifecycle` 对象可用于排查前后台切换时的 `SURFACE_PENDING`。旧版或精简快照可能缺少该对象，调用方可用 `optJSONObject("lifecycle")` 读取。
+
+- `app_state` 是读包循环检查的应用状态。0 为 UNKNOWN，1 为 CREATED，2 为 STARTED，3 为 RESUMED，4 为 PAUSED，5 为 STOPPED，6 为 DESTROYED。后面三种状态会暂停读包。
+- `generation` 随应用状态变化递增。同一次播放可跨越多次应用状态变化，播放代次见 `video_timing.generation`。
+- `surface_attached` 表示当前流已绑定 Surface，`presentation_in_flight` 表示显示目标变更还在处理中。前台等待 Surface 时，可对比两次 `video_timing.udp_read.count` 和 `video_timing.demux.count` 判断 UDP 流是否还在推进。
+
+#### 音频排队和丢弃统计
+
+完整统计的 `audio.buffers` 可能缺失，未采样或采样超过 500 ms 时为 `null`。各时长单位为微秒。
+
+| 字段 | 含义 |
+| --- | --- |
+| `pcm_us`、`pending_us`、`track_us` | 原生队列、待写入 PCM 和 AudioTrack 中尚未播放的时长。三者之和估算本机音频排队量，未计入网络和扬声器延迟。 |
+| `pcm_limit_us`、`track_limit_us` | 当前原生 PCM 入队上限和 AudioTrack 有效容量。单个新解码块本身大于上限时，原生队列仍完整保留该块，允许暂时超出。 |
+| `pcm_overflows`、`pcm_dropped_us` | 本次原生队列会话内触发淘汰的入队次数和累计丢弃时长。显式清队列也计入丢弃时长。比较同一会话内的两次读数可得到区间增量。 |
+| `underruns`、`silence_us`、`catching_up` | AudioTrack 欠载次数（不可用时为 `null`）、主动补静音时长和采样时是否正在变速追赶。 |
+
+原生队列超限时，从最早的未读 PCM 开始淘汰，按完整采样帧保留能放下的尾部。一次只丢少量采样也会计为一次溢出，评估损失时应结合 `pcm_dropped_us` 的增量和同期排队量。保留更多 PCM 可能延长停顿后的追赶时间。
+
+播放器解码输出为交错 S16 时，如果有上一段的尾样本，淘汰后会在约 1 ms 内逐声道过渡到新样本。中间补过静音时从零过渡。此处理不增加采样帧，也不改变播放时间戳。
+
+#### 视频各阶段的停顿统计
+
+`getStreamStats()` 的 JSON 在支持时包含 `video_timing`。常规构建默认采集，无需开启逐包日志。以下示例在已处理 `JSONException` 的代码中读取最近的 GL 提交间隔。
+
+```java
+String raw = player.getStreamStats();
+JSONObject timing = raw == null ? null : new JSONObject(raw).optJSONObject("video_timing");
+if (timing != null) {
+    JSONObject swaps = timing.getJSONObject("gl_swap");
+    JSONArray gaps = swaps.getJSONArray("recent");
+    if (gaps.length() > 0) {
+        JSONObject gap = gaps.getJSONObject(gaps.length() - 1);
+        Log.i(TAG, "GL 提交间隔 " + gap.getLong("gap_us") / 1000.0 + " ms");
+    }
+}
+```
+
+每次成功打开输入并完成探测后，`generation` 加一并重置统计。跨代次不能直接计算差值。统计只针对当前选中的视频轨，采样时刻 `sample_us` 和间隔结束时刻 `end_us` 使用设备单调时钟，时间字段以微秒计。排查卡顿时请按 generation 分组，分别比较各阶段的统计。
+
+| 阶段 | 记录时机 | 标签或附加字段 |
+| --- | --- | --- |
+| `kernel` | 从 UDP 内核时间戳估算到达时间 | RTP 序号 |
+| `udp_read` | 从 RTSP 的 RTP socket 读取并通过源地址过滤 | RTP 序号，`kernel_age_us` 为后包从内核到读取的时间，不可用时为 −1 |
+| `rtp_out` | 从重排队列取出或直接送至 RTP 解析器 | RTP 序号，`queue_wait_us` 为后包的重排等待时间 |
+| `demux` | `av_read_frame` 返回视频包 | PTS，缺失时用 DTS，`read_call_us` 只含本次调用 |
+| `codec_in` / `codec_out` | 硬解 GL 成功送入压缩数据 / 请求把有效解码输出释放到 Surface | PTS |
+| `gl_latch` / `gl_swap` | 获取新纹理 / 完成新画面的 EGL 交换 | 纹理时间戳换算成微秒 |
+
+各阶段的 `count` 为累计次数，`idle_us` 为距最近有效记录的时间，无记录时为 −1。`max_gap_us`、`over_100ms`、`over_250ms` 统计已结束的间隔。`recent` 按时间顺序保留最近六次超过 100 ms 的间隔，其中 `before`、`after` 是相邻事件的标签。只保留标签与计时，不保存包内容。标签可能重复、回绕或因探测而偏移，比较不同阶段时还要核对时间区间。主动暂停、后台和 Surface 分离也可能形成长间隔。
+
+- `rtp_observed`、`udp_observed`、`kernel_enabled` 分别表示 RTP 解析、UDP 读取、内核时间戳能力。本版 arm64-v8a、armeabi-v7a 和 x86_64 的 FFmpeg 均包含 RTSP 观测接口。TCP 没有 UDP 时间戳。旧库可继续使用解复用及下游统计。非硬解 GL 路径没有上述硬解和 GL 阶段记录。
+- `timestamp_misses` 统计缺失或被丢弃的内核时间戳。系统时间突变时中断相邻样本比较。`max_kernel_age_us` 为最大读取时的包龄。`queued`、`late`、`max_queue_depth` 和 `max_queue_wait_us` 分别表示重排入队总数、判迟丢弃总数、最大队列深度和已出队包最大等待时间。判迟次数不能作为网络丢包总数。
+- `udp_socket.overflow_enabled` 表示该视频 RTP socket 已成功启用 `SO_RXQ_OVFL`。`sampled` 表示已读到带完整控制区的 RTP 包，`rcvbuf_bytes` 为实际 `SO_RCVBUF`，未知时为 −1。`control_truncated` 统计控制区截断的次数，截断的包不更新丢包计数。只有启用且已采样时才能解读 `drops`，TCP、旧 FFmpeg 库及未开始读包的连接可能显示零。
+- `udp_socket.drops` 是最近读取到的本 socket 累计丢包数，按 32 位回绕扩展。首个观测值可能包含探测期间的丢包。后续丢包需要等新包携带计数才可见，连接关闭前的末次快照可能少计。`count` 统计计数增加的次数，`recent` 保留最近六次，含观察时间 `at_us`、前后读取的序号 `before`、`after`、增量 `delta` 及累计值 `total`。首包前序号为 −1。
+- `udp_socket.max_packets_10ms` 是单个 10 ms 窗口内观察到的最大到包数。窗口从首个有效内核时间戳起算，遇到窗口外的包时重新开始，时间戳缺失或回退时中断。`age_over_50ms` 是读取时内核包龄超过 50 ms 的包数。两项均依赖有效的内核时间戳。
+- `decoder_submit` 记录硬解 GL 在播放数据线程提交压缩包的耗时，`codec_start` 记录后台配置和启动 MediaCodec 到重新取得解码器状态锁的耗时。两者均有调用次数、最大耗时 `max_us`、超过 50 ms 的次数 `over_50ms`、最近一次慢调用结束时间和持续时间 `last_slow_end_us`、`last_slow_duration_us`。两项可并发，不可相加。切流等操作取消的配置不计入完成次数。
+- `last_codec_start` 记录最近一次未取消的配置尝试，包括失败的尝试。`scheduled_us` 是提交配置任务的设备单调时间，`elapsed_us` 从提交任务算起，包含后台线程调度时间。`submit_us` 是触发此次配置的那次 `decoder_submit` 耗时。`buffered_packets` 是配置返回时暂存的视频包数，含起始 IDR，不能据此判断已出图。
+- `last_codec_start.udp_reads` 是从安排启动到任务完成时观察到的 UDP 读取次数。`before` 和 `first` 分别为安排前最后一次和窗口内第一次读取的 RTP 序号。`first_gap_us` 为两次读取的间隔，`first_kernel_age_us` 为窗口内首包在内核等待的时间，`max_kernel_age_us` 为该窗口的最大等待时间。缺失的序号、间隔、内核等待时间或提交耗时用 −1 表示。TCP、源端断流或启动很快时可能没有并发 UDP 读取。
+
+#### RTSP TCP 持续积压
+
+前台出画的 RTSP TCP 直播可在 `getStreamStats()` 的 `video_timing.tcp_backlog` 查看。每次打开输入重新计数。应用生命周期或展示代次变化、缺失或损坏的时间戳、明显跳变会使当前估算重新起算。积压估算优先使用 DTS，缺失时使用 PTS。每次有新媒体时间时，累加设备单调时钟增量与媒体增量之差，扣除约千分之一的时钟漂移余量，最低为零。开始采样前已经存在的固定延迟无法由此推算。
+
+| 字段 | 含义 |
+| --- | --- |
+| `enabled`、`recovery_enabled` | 当前输入启用积压测量、策略允许积压恢复 |
+| `cooldown_ms` | 配置的冷却毫秒数。0 表示自适应，实际触发间隔至少 15 秒 |
+| `samples`、`resets` | 有效时间戳采样次数、当前输入清除已有基线的次数 |
+| `lag_ms`、`peak_ms` | 当前相对积压、该输入历史峰值 |
+| `over_ms`、`sustained` | 当前超限观察时长、达到持续积压条件 |
+| `video_kbps` | 最近一个至少 1 秒的采样窗口内，解复用返回的压缩视频负载速率，首个窗口完成前为 −1 |
+| `pending_bytes`、`max_pending_bytes` | 视频读包返回后采到的本机 TCP 内核待读字节数和该输入最大值，未取得时为 −1。仅直连 TCP 且 FFmpeg 提供查询扩展时可用 |
+
+相对积压达到 2 秒时开始观察。持续至少 2 秒且媒体时间前进至少 1 秒时判为持续积压。若到包极慢，观察至少 3 秒且当前积压至少 4 秒、期间有至少 4 次媒体时间前进，也判为持续积压。从窗口内峰值回落超过 250 ms 或积压降至 2 秒以下时，结束本次观察。以上为当前实现的工程阈值。
+
+`RecoveryOptions.builder().recoverOnTcpBacklog(true).build()` 开启主动恢复。只有进入播放状态、前台 Surface 稳定且已有新出画、未在录像时才允许积压触发重连。沿用原有恢复事务和重试上限。数据处理循环内，默认两次积压恢复的触发时刻至少间隔 30 秒。重连后的新输入重新建立时间基线，可通过 `generation`、`RecoveryStats` 与实际画面帧号核对是否回到直播位置。内核待读字节数为零时仍可能存在上游积压。
+
+选择自适应冷却时，首次持续积压仍可直接触发。后续按上次积压触发到新输入首次 GL 画面提交的耗时，以及当前超限窗口内的积压增长速度判断。增长速度为设备经过时间与媒体前进时间之差占设备经过时间的比例。例如每 64 ms 收到 40 ms 视频时，增长速度约为 37.5%。
+
+| 当前条件 | 最短触发间隔 |
+| --- | ---: |
+| 上次恢复失败、缺少可靠首帧记录、关键帧反馈超时或首帧耗时超过 2 秒 | 30 秒 |
+| 持续积压低于 3.5 秒、从窗口峰值回落超过 100 ms 或增长速度低于 10% | 30 秒 |
+| 通过以上检查，首帧耗时至多 1.5 秒，增长速度连续至少 500 ms 保持在 25% 及以上 | 15 秒 |
+| 通过以上检查的其他情况 | 20 秒 |
+
+每次收到有效视频包时重新判断。间隔到期仍需满足持续积压和播放条件。固定间隔模式仅按所配间隔限制触发。连接失败后的重试由 `maxAttempts` 和 `retryIntervalMs` 控制。
+
+```java
+RecoveryOptions recovery = RecoveryOptions.builder()
+        .recoverOnTcpBacklog(true)
+        .tcpBacklogCooldownMs(RecoveryOptions.ADAPTIVE_TCP_BACKLOG_COOLDOWN)
+        .build();
+```
+
+#### 硬解 GL 参考链与首帧诊断
+
+以下字段属于 `video_timing`。按当前输入代次累计，`recent` 和 `codec_starts` 各保留最近六条，按时间从早到晚排列。设备时间使用单调时钟，媒体 PTS 仅作关联标签。
+
+- `udp_skips` 与 `rtp_skips` 分别统计 UDP 读取及重排后 RTP 解析入口的相邻序号向前跳跃次数。按 16 位计算差值，记录 2 到 32767，支持回绕。`recent` 给出 `at_us`、`before`、`after` 和当时已观察到的累计 `socket_drops`。UDP 跳号可能被重排修复，切换 SSRC 也可能引起跳号。重排期间可能读入后续包，逐段归因时应核对 `udp_socket.recent` 中同一对序号的增量与源端记录。
+- `codec_starts` 中每条记录与 `last_codec_start` 同结构，`clean_pts_us` 对应触发配置的同步包，`result` 为配置或启动返回值，0 表示成功。异步启动期间若旧参考链失效，实际送入的同步包可能更晚。
+- `decoder_recovery` 的 `count` 包括初始等待和后续中断。每条记录包含 `reason`、开始时间 `since_us`、触发包或队首的 `trigger_pts_us`，以及清队列前的 `queue_packets`、`queue_bytes` 和队首年龄 `oldest_ms`。无队首时年龄为 −1。媒体时间缺失时可见 FFmpeg 的 `AV_NOPTS_VALUE`，硬解实际送入时可能已生成替代时间戳。
+- `dropped` 为触发中断时丢弃的包数，`waiting_drops` 为随后等待同步时跳过的包数，其中 `missing_params` 为等待参数集的包数。`wait_us` 从事件开始算到门控放行同步包、下一次中断或采样时刻。前一次尝试可能因再次中断而没有出图。
+- `clean_us`、`input_us`、`output_us`、`swap_us` 分别记录放行同步包、首次成功送入硬解、首次有效输出和首次与输出时间戳匹配的 EGL 交换，0 表示尚未记录。相应的 `*_pts_us` 为媒体时间，阶段未发生时为 −1。SurfaceTexture 可能合并多个输出。
+
+| 常见 reason | 含义 |
+| --- | --- |
+| `initial`、`resync`、`parameter_change` | 初次门控、重新等待同步、参数集变化 |
+| `startup_corrupt`、`input_corrupt` | 启动暂存或硬解输入遇到 FFmpeg 标记损坏的包 |
+| `startup_packets`、`startup_bytes`、`startup_expired` | 暂存包数、字节数或时间超限 |
+| `input_packets`、`input_bytes`、`input_expired` | MediaCodec 压缩输入队列包数、字节数或时间超限 |
+| `output_format`、`input_not_clean`、`startup_invalid` | 输出格式变化、后端拒绝起始包、暂存参考链或负载无效 |
+| `configure_failed`、`start_failed`、`codec_resources` | 配置失败、启动失败、硬解资源不足。运行期失败按具体阶段记录，例如 `input-buffer`、`queue-input`、`async-error` |
+
+#### RTSP 单播 UDP 和直连 TCP 主动请求同步帧
+
+硬解 GL 和软解显示管线通过 `video_timing.keyframe_feedback` 提供当前输入的统计。本版三个架构的预编译库支持这条路径。视频 SDP 需声明 `RTP/AVPF`，且 `a=rtcp-fb` 指定本轨负载类型或 `*`。SETUP 应确认 AVPF。UDP 需要相邻的 RTP、RTCP 服务端端口，直连 TCP 需要相邻且在 0 至 255 范围内的交织通道。播放器使用 SETUP 响应中分配的第二个通道写出复合 RTCP。服务端返回 461 时播放器在同一连接上改用 AVP 再次 SETUP。组播、隧道、SRTP、旧版 FFmpeg 和缺少上述协商的输入采用原有同步帧等待路径。
+
+- `pli_enabled` 对应 `nack pli`。实时播放中，硬解启动门控、暂存或输入队列以及软解显示管线检测到损坏包时，由网络线程在下一次读包前尝试发送 PLI。首个 IDR 损坏也适用。前台显示、Surface 已绑定且管线运行时才允许发送。软解成功入队完整同步帧后取消重试。
+- `fir_enabled` 对应 `ccm fir`。硬解首次中途加入视频轨时，门控已开始跳过输入，持续 800 ms 仍在等待首个同步帧才请求 FIR。重发沿用同一命令序号。TCP 仅协商到 PLI 时，加入后缺失参考链也在等待 800 ms 后请求 PLI。若等待期间确认丢包且已协商 PLI，尚在延迟中的加入请求会切换为即时 PLI。仅支持 FIR 的源在播放中丢包时等待自然同步帧。
+- 单路请求间隔至少 400 ms，每次等待最多尝试两次。发送窗口从首次允许发送时起算 800 ms，门控接收完整同步包即取消。超时后继续等待自然同步帧，长时间无包或无出图由原有播放恢复策略处理。窗口在读包循环中按单调时钟检查，阻塞期间不补发过期请求。
+- `backfill_attempts` 统计低延迟硬解 GL 出画后，为追平 RTSP TCP 集中补包而尝试发送的次数。播放器用已输出帧数估算队列排空时间，超过剩余追平预算时优先请求 PLI，仅有 FIR 时请求 FIR。每次补包最多尝试一次，与丢包和首帧请求共用 400 ms 间隔。成功写出计入 `pli_sent` 或 `fir_sent`，失败计入 `errors`。请求期间继续解码，`pending_fmt` 和 `timeouts` 只统计等待同步帧的恢复窗口。
+- `pending_fmt` 为 0、1、4 时分别表示空闲、等待 PLI 恢复、等待 FIR 恢复。`pli_sent`、`fir_sent` 统计本地写出成功次数，`errors`、`last_error` 记录发送失败次数与最近一次返回值，`timeouts` 统计到期的等待窗口，`last_attempt_us` 为最近一次尝试的设备单调时间。硬解可通过 `decoder_recovery` 中的 `wait_us`、`swap_us` 判断实际恢复速度，软解可在逐帧日志中核对 `software_in` 和 `software_swap`。源端日志可核对请求是否到达。
+
+硬解重连后，若首帧常规延期次数已用完、视频包持续到达，且解码器仍因等待初始同步帧而跳过输入，播放器每次最多再等 700 ms。同步帧放行后，异步硬解启动最多可用放行时起的 700 ms。两者共用从恢复后首个视频包算起的 8.5 秒额外等待截止点。该规则仅用于延长常规时限，缺少参数集、发生解码中断或已提交画面时退出。成功恢复以新画面回调为准。
+
+#### 恢复统计
 
 JSON 中的 `recovery` 对象包含恢复运行时信息：
 
@@ -1398,7 +1586,7 @@ player.setOnMediaInfoReady(mediaInfo -> {
 - `NETWORK_TIMEOUT`、`NETWORK_ERROR`、`CONNECTION_FAILED`、`RECONNECTION_FAILED`
 - `STREAM_NOT_FOUND`、`STREAM_INFO_FAILED`、`NO_DATA_AVAILABLE`、`BUFFER_TIMEOUT`
 - `DECODE_ERROR`、`DECODE_FAILED`、`RENDER_ERROR`
-- `RESOURCE_ALLOCATION_FAILED`、`MEMORY_ALLOCATION_FAILED`
+- `RESOURCE_LIMIT_EXCEEDED`、`RESOURCE_ALLOCATION_FAILED`、`MEMORY_ALLOCATION_FAILED`
 - `INITIALIZATION_ERROR`、`CONFIGURATION_FAILED`、`OPERATION_CANCELLED`、`OPERATION_FAILED`
 - `CLEANUP_ERROR`、`CLEANUP_FAILED`、`NOT_INITIALIZED`
 - `LICENSE_FILE_MISSING`、`LICENSE_INVALID`、`LICENSE_EXPIRED`、`LICENSE_APP_MISMATCH`
@@ -1540,6 +1728,8 @@ RTP 头），不能只提交 NAL payload。常用方法：
 无限恢复，`1..20` 表示有限恢复。`builder()` 默认使用 `INFINITE`。
 
 ### 13.17 公开枚举的数值转换
+
+`StreamErrorCode` 按本版原生 `ffmpeg::ErrorCode` 对齐。旧版 Java 枚举中 `CLEANUP_ERROR` 为 58，现为 60。`NO_DATA_AVAILABLE` 至 `UNKNOWN_ERROR` 原为 64 至 73，现为 65 至 74。例如 `RecoveryStats.lastErrorCode` 为 66 表示 `CLEANUP_FAILED`。跨版本读取已保存的 Java 枚举数字时需要同时参考生成它的版本。
 
 `StreamConfig.TransportProtocol`、`DecodeMode`、`HardwareRenderMode`、`SoftwareRenderMode`、
 `LatencyMode`、`ClockPolicy`、`YUVPixelFormat`、`StreamStateCode` 和 `StreamErrorCode` 均提供
